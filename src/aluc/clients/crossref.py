@@ -28,7 +28,7 @@ def _extract_crossref_item_metadata(item: Dict[str, Any]) -> OfficialWorkMetadat
 
     # Extração de ano (published-print, published-online ou issued)
     year: Optional[int] = None
-    for date_field in ("published-print", "published-online", "issued", "created"):
+    for date_field in ("published-print", "published-online", "issued"):
         date_obj = item.get(date_field) or {}
         parts = date_obj.get("date-parts") or []
         if parts and parts[0] and isinstance(parts[0][0], int):
@@ -51,6 +51,7 @@ def _extract_crossref_item_metadata(item: Dict[str, Any]) -> OfficialWorkMetadat
         doi_oficial=doi,
         url_oficial=url,
         tipo_oficial=work_type,
+        isbns=item.get("ISBN") or [],
     )
 
 
@@ -86,10 +87,20 @@ class CrossrefClient:
         # Verifica no doi.org se o handle existe em outra agência (ex: DataCite)
         handle_url = f"{self.DOI_HANDLE_URL}/{encoded_doi}"
         h_status, h_data = self.http.get_json(handle_url)
-        if h_status == 404 or (h_data and h_data.get("responseCode") == 100):
+        if status == 404 and (h_status == 404 or (h_data and h_data.get("responseCode") == 100)):
             return "INEXISTENTE_404", None
 
         if h_status == 200 and h_data and h_data.get("responseCode") == 1:
+            status_dc, payload = self.http.get_json(f"https://api.datacite.org/dois/{encoded_doi}")
+            attrs = (((payload or {}).get("data") or {}).get("attributes") or {})
+            if status_dc == 200 and (attrs.get("doi") or "").casefold() == clean_doi.casefold() and attrs.get("titles"):
+                return "RESOLVIDO", OfficialWorkMetadata(
+                    fonte_api="DataCite", doi_oficial=attrs["doi"],
+                    titulo_oficial=attrs["titles"][0].get("title") or "",
+                    autores_oficiais=[person["name"] for person in attrs.get("creators", []) if person.get("name")],
+                    ano_oficial=attrs.get("publicationYear"), url_oficial=attrs.get("url"),
+                    tipo_oficial=(attrs.get("types") or {}).get("resourceTypeGeneral"),
+                )
             return "REGISTRADO_OUTRA_AGENCIA", None
 
         return "ERRO_CONEXAO", None

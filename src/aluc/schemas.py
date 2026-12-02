@@ -68,6 +68,7 @@ class VerdictStatus(str, Enum):
     """Status final da Matriz de Decisão (Seção 4)."""
 
     VALIDA = "VÁLIDA"
+    INCONCLUSIVA = "INCONCLUSIVA"
     SUSPEITA = "SUSPEITA (Revisar)"
     ALUCINADA = "ALUCINADA"
 
@@ -77,8 +78,10 @@ class HallucinationCategory(str, Enum):
 
     NONE = "Nenhuma (Referência Íntegra)"
     CONSULTA_INCONCLUSIVA = "Consulta incompleta (Revisão Manual)"
+    EXTRACAO_INCONCLUSIVA = "Extração inconclusiva (Revisão Manual)"
     GHOST_REFERENCE = "Invenção Total (Ghost Reference)"
     CHIMERA = "Referência Quimera (Mosaico de Metadados)"
+    DOI_NAO_LOCALIZADO = "DOI não localizado nos registros consultados"
     DOI_FABRICATION = "Invenção de DOI (DOI Inexistente / 404)"
     DOI_HIJACKING = "Sequestro de DOI (DOI Cruzado / Hijacked)"
     VENUE_OR_YEAR_DISTORTION = "Distorção de Veículo ou Ano"
@@ -98,6 +101,7 @@ class OfficialWorkMetadata(BaseModel):
     doi_oficial: Optional[str] = None
     url_oficial: Optional[str] = None
     tipo_oficial: Optional[str] = None
+    isbns: List[str] = Field(default_factory=list)
 
 
 class ComparisonMetrics(BaseModel):
@@ -105,7 +109,8 @@ class ComparisonMetrics(BaseModel):
 
     doi_informado: Optional[str] = None
     doi_resolvido: bool = False
-    doi_status: str = "NAO_INFORMADO"  # NAO_INFORMADO | VALIDO_CORRESPONDENTE | INEXISTENTE_404 | CRUZADO_HIJACKED
+    # NAO_INFORMADO | VALIDO_CORRESPONDENTE | INEXISTENTE_404 | CRUZADO_HIJACKED | RESOLVIDO_SEM_COMPARACAO
+    doi_status: str = "NAO_INFORMADO"
     similaridade_titulo_pct: float = 0.0
     faixa_similaridade_titulo: str = "NAO_ENCONTRADO"  # FORTE (>=85%) | PARCIAL (60-84%) | BAIXA (<60%)
     correspondencia_autoria: str = "SEM_INTERSECAO"    # ALTA | PARCIAL | SEM_INTERSECAO | NAO_AVALIADO
@@ -118,6 +123,9 @@ class ComparisonMetrics(BaseModel):
     ano_aceitavel: Optional[bool] = None
     excecao_escopo_rn05: bool = False
     motivo_rn05: Optional[str] = None
+    titulo_confiavel: bool = True
+    autores_confiaveis: bool = True
+    motivo_extracao: Optional[str] = None
 
 
 class ToolCallTrace(BaseModel):
@@ -134,7 +142,7 @@ class AgentFinalJudgment(BaseModel):
     """Schema de saída estruturada produzida pelo Agente Auditor após o ciclo de Tool-Calling."""
 
     status_final: VerdictStatus = Field(
-        description="Status único conforme Matriz de Decisão: 'VÁLIDA', 'SUSPEITA (Revisar)' ou 'ALUCINADA'."
+        description="Status único conforme Matriz de Decisão: 'VÁLIDA', 'SUSPEITA (Revisar)', 'INCONCLUSIVA' ou 'ALUCINADA'."
     )
     categoria_taxonomia: HallucinationCategory = Field(
         description="Classificação específica segundo a Taxonomia de Alucinações (Seção 2) e RN05."
@@ -171,6 +179,8 @@ class ReferenceAuditResult(BaseModel):
     diagnostico_explicativo: str
     acao_recomendada: str
     melhor_correspondencia_oficial: Optional[OfficialWorkMetadata] = None
+    candidato_nao_confirmado: Optional[OfficialWorkMetadata] = None
+    dois_ambiguos: List[str] = Field(default_factory=list)
     metricas: ComparisonMetrics = Field(default_factory=ComparisonMetrics)
     rastro_tools: List[ToolCallTrace] = Field(default_factory=list)
     falhas_consulta: List[str] = Field(default_factory=list)
@@ -190,6 +200,7 @@ class AuditReport(BaseModel):
     )
     total_analisado: int = 0
     total_valido: int = 0
+    total_inconclusivo: int = 0
     total_suspeito: int = 0
     total_alucinado: int = 0
     resultados: List[ReferenceAuditResult] = Field(default_factory=list)
@@ -210,6 +221,7 @@ class AuditReport(BaseModel):
         self.total_valido = sum(
             1 for r in self.resultados if r.status_final == VerdictStatus.VALIDA
         )
+        self.total_inconclusivo = sum(r.status_final == VerdictStatus.INCONCLUSIVA for r in self.resultados)
         self.total_suspeito = sum(
             1 for r in self.resultados if r.status_final == VerdictStatus.SUSPEITA
         )
