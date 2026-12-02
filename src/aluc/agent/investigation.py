@@ -90,6 +90,18 @@ def compatible_correction(ref: ParsedReference, work: OfficialWorkMetadata) -> b
     )
 
 
+def wrong_doi_review(ref: ParsedReference, work: OfficialWorkMetadata) -> tuple[str, str]:
+    """Texto para um DOI cruzado cuja obra citada foi verificada por outro registro.
+
+    A obra existe e apenas o DOI aponta para outra obra: o caso fica em revisão (SUSPEITA),
+    não como alucinação. Retorna (complemento do diagnóstico, ação recomendada).
+    """
+    return (
+        f" A obra citada foi localizada em {work.fonte_api} com o DOI {work.doi_oficial or 'não informado'}.",
+        f"A obra existe. Substituir o DOI citado ({ref.doi}) pelo DOI verificado ({work.doi_oficial or 'sem DOI'}).",
+    )
+
+
 def make_correction(work: OfficialWorkMetadata, index: int) -> VerifiedCorrection:
     kind = (work.tipo_oficial or "").lower()
     if kind in {"journal-article", "article", "journalarticle"}:
@@ -277,6 +289,10 @@ def _investigate_batch(
             result.diagnostico_explicativo = build_deterministic_explanation(ref, work, metrics, verdict, category)
             if result.falhas_consulta:
                 result.diagnostico_explicativo += " Consultas incompletas em " + ", ".join(result.falhas_consulta) + "."
+        else:
+            note, result.acao_recomendada = wrong_doi_review(ref, work)
+            result.status_final = VerdictStatus.SUSPEITA
+            result.diagnostico_explicativo += note
         result.correcao_verificada = make_correction(work, result.indice)
         result.estado_investigacao = "Correção verificada"
     return 2

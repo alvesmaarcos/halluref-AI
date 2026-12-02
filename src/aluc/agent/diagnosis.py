@@ -13,6 +13,14 @@ def build_deterministic_explanation(
     verdict: VerdictStatus,
     category: HallucinationCategory,
 ) -> str:
+    if category == HallucinationCategory.EXTRACAO_INCONCLUSIVA:
+        authors = ", ".join(ref.autores) if ref.autores else "não informados"
+        return (
+            f"Extração inconclusiva: {metrics.motivo_extracao}. Título extraído: '{ref.titulo}'; "
+            f"autores extraídos: [{authors}]. A falta de correspondência nas bases pode decorrer da "
+            f"separação incorreta dos campos, e não de uma obra inexistente. "
+            f"Trecho original: '{ref.texto_original[:300]}'."
+        )
     if category == HallucinationCategory.UNVERIFIABLE_GREY_LITERATURE:
         return f"Verificação manual indicada pelo escopo da fonte. {metrics.motivo_rn05}."
     if category == HallucinationCategory.DOI_NAO_LOCALIZADO:
@@ -31,6 +39,10 @@ def build_deterministic_explanation(
         missing = [name for name in metrics.sobrenomes_citados if name not in metrics.sobrenomes_em_comum]
         if missing:
             evidence += " Sobrenomes citados sem correspondência: " + ", ".join(missing) + "."
+    if (metrics.doi_status == "RESOLVIDO_DIVERGENTE" and metrics.faixa_similaridade_titulo == "BAIXA"
+            and metrics.primeiro_autor_coincide and metrics.ano_aceitavel is True):
+        return (f"O DOI citado ({ref.doi}) corresponde a uma obra dos mesmos autores e ano, mas o título diverge "
+                f"(possível tradução, subtítulo ou erro de extração). {evidence}")
     if category == HallucinationCategory.DOI_HIJACKING:
         return f"O DOI citado ({ref.doi}) identifica um registro com título, autoria e ano divergentes. {evidence}"
     if verdict == VerdictStatus.INCONCLUSIVA:

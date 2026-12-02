@@ -95,6 +95,13 @@ def extract_surname(author_name: str) -> str:
             return tokens[-2]
         return tokens[-1]
 
+    # Caso Vancouver 'Sobrenome AB' (iniciais maiúsculas sem ponto após o sobrenome)
+    raw_tokens = cleaned.split()
+    if len(raw_tokens) > 1 and re.fullmatch(r"[A-ZÀ-Ý]{1,3}", raw_tokens[-1]):
+        tokens = normalize_text(" ".join(raw_tokens[:-1])).split()
+        if tokens:
+            return tokens[-1]
+
     # Caso 'Nome Do Meio Sobrenome'
     tokens = normalize_text(cleaned).split()
     if not tokens:
@@ -239,6 +246,40 @@ def evaluate_year_tolerance(
     return diff, (diff <= 2)
 
 
+_AUTHOR_LIKE_TITLE = re.compile(r"^[^\W\d_][\w'’\-]*,\s*(?:[A-ZÀ-Ý]\.?\s*)+$")
+
+
+def assess_title_quality(title: str) -> Optional[str]:
+    """Retorna o motivo pelo qual o título extraído não é confiável, ou None se parecer um título.
+
+    Um título mal separado (ex.: 'He, X' ou 'A.; SOUZA, M') produz buscas sem resultado e,
+    sem este filtro, seria tomado como evidência de referência inexistente.
+    """
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return "título não extraído"
+    if ";" in cleaned or re.match(r"^[A-ZÀ-Ý]\.(?:\s|;|,|$)", cleaned):
+        return "o título extraído contém parte da lista de autores"
+    if _AUTHOR_LIKE_TITLE.match(cleaned):
+        return "o título extraído tem formato de nome de autor"
+    if not re.search(r"[^\W\d_]{3,}", cleaned):
+        return "o título extraído não contém palavras"
+    return None
+
+
+def assess_authors_quality(authors: List[str]) -> Optional[str]:
+    """Retorna o motivo pelo qual a lista de autores extraída não é confiável, ou None."""
+    for author in authors:
+        letters = re.sub(r"[^\w]|\d|_", "", author)
+        if normalize_text(author) in ET_AL_TOKENS or "et al" in normalize_text(author):
+            continue
+        if len(letters) < 2:
+            return f"autor extraído incompleto ('{author}')"
+        if author.count(",") >= 3 or re.search(r"\s&\s|\band\b", author) or re.search(r"\d", author):
+            return f"vários autores extraídos como um só ('{author[:60]}')"
+    return None
+
+
 def evaluate_scope_exception_rn05(ref: ParsedReference) -> Tuple[bool, Optional[str]]:
     """Verifica se a referência se enquadra nas Exceções de Escopo da RN05:
     Normas técnicas (ISO, ABNT, NBR, IEEE), legislação, páginas web (@misc / URLs),
@@ -353,6 +394,13 @@ def compute_comparison_metrics(
 ) -> ComparisonMetrics:
     """Consolida todas as métricas das regras RN01 a RN05 entre a referência citada e um candidato oficial."""
     is_rn05, reason_rn05 = evaluate_scope_exception_rn05(ref)
+    title_issue = assess_title_quality(ref.titulo)
+    authors_issue = assess_authors_quality(ref.autores)
+    extraction = {
+        "titulo_confiavel": title_issue is None,
+        "autores_confiaveis": authors_issue is None,
+        "motivo_extracao": "; ".join(i for i in (title_issue, authors_issue) if i) or None,
+    }
 
     if official is None:
         return ComparisonMetrics(
@@ -371,6 +419,7 @@ def compute_comparison_metrics(
             ano_aceitavel=None,
             excecao_escopo_rn05=is_rn05,
             motivo_rn05=reason_rn05,
+            **extraction,
         )
 
     sim_pct = calculate_title_similarity(ref.titulo, official.titulo_oficial)
@@ -416,6 +465,7 @@ def compute_comparison_metrics(
         ano_aceitavel=year_ok,
         excecao_escopo_rn05=is_rn05,
         motivo_rn05=reason_rn05,
+        **extraction,
     )
 
 
@@ -425,7 +475,29 @@ def evaluate_decision_matrix(
     """Aplica a Matriz de Decisão (Seção 4 do DRS) sobre as métricas consolidadas.
 
     Retorna (status_final, categoria_taxonomia, acao_recomendada).
+
+    Um veredito que depende de um campo mal extraído é rebaixado para revisão manual
+    (Extração inconclusiva): a falha da extração não é evidência de que a referência foi fabricada.
     """
+    verdict, category, action = _apply_decision_rules(metrics)
+    # Vereditos que dependem do título ou dos autores extraídos (DOI cruzado, falsa autoria,
+    # título sem correspondência) não se sustentam quando a extração desses campos falhou.
+    depends_on_extraction = (
+        verdict in {VerdictStatus.ALUCINADA, VerdictStatus.INCONCLUSIVA}
+        or category == HallucinationCategory.FALSE_AUTHORSHIP
+    ) and category != HallucinationCategory.UNVERIFIABLE_GREY_LITERATURE
+    if depends_on_extraction and not (metrics.titulo_confiavel and metrics.autores_confiaveis):
+        return (
+            VerdictStatus.INCONCLUSIVA,
+            HallucinationCategory.EXTRACAO_INCONCLUSIVA,
+            "Conferir a referência no documento: título ou autores não foram separados com segurança.",
+        )
+    return verdict, category, action
+
+
+def _apply_decision_rules(
+    metrics: ComparisonMetrics,
+) -> Tuple[VerdictStatus, HallucinationCategory, str]:
     review = "Confira o trecho original e o registro bibliográfico antes de alterar a referência."
     inconclusive = (VerdictStatus.INCONCLUSIVA, HallucinationCategory.CONSULTA_INCONCLUSIVA, review)
     strong = metrics.faixa_similaridade_titulo == "FORTE"

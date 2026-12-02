@@ -21,9 +21,10 @@ python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 ```
 
-### 2. Configurar o Gemini (opcional)
+### 2. Configurar variáveis de ambiente
 
-Copie `.env.example` para `.env` e preencha `GEMINI_API_KEY` com a chave do Google AI Studio.
+Copie `.env.example` para `.env` e preencha `GEMINI_API_KEY` com a chave do Google AI Studio (opcional: a auditoria em Python também funciona sem ela).
+
 ```powershell
 Copy-Item .env.example .env
 ```
@@ -33,6 +34,7 @@ Copy-Item .env.example .env
 | `GEMINI_API_KEY` | Ativa a extração assistida e a investigação em lote. `GOOGLE_API_KEY` é uma alternativa. |
 | `ALUC_GEMINI_PARSER_MODEL` | Modelo para separar campos bibliográficos. Padrão `gemini-3.5-flash-lite`. |
 | `ALUC_GEMINI_MODEL` | Modelo para planejar buscas e selecionar candidatos na investigação. Padrão `gemini-3.8-flash`. Na interface Web, a seleção da barra lateral define o modelo dessa execução. |
+| `SEMANTIC_SCHOLAR_API_KEY` | Recomendada (gratuita, solicitada em https://www.semanticscholar.org/product/api#api-key). Sem ela, o Semantic Scholar responde HTTP 429 com frequência e as referências afetadas ficam como consulta incompleta. Respostas 429 são repetidas automaticamente até duas vezes. |
 
 Os limites de requisições variam por projeto e modelo. O relatório conta as tentativas de extração e investigação separadamente. [Limites no Google AI Studio](https://aistudio.google.com/rate-limit)
 
@@ -89,7 +91,7 @@ Se a extração devolver um bloco vazio, o relatório registra um aviso e zero r
 
 Cada item vira um `ParsedReference` com texto original, título, autores, ano, veículo de publicação, DOI, URL e tipo inferido. No BibTeX, o leitor limpa a marcação LaTeX, separa autores pelo delimitador `and` e procura o veículo em campos como `journal`, `booktitle` e `publisher`. Em texto livre, o parser reconhece BibTeX embutido ou separa itens por `\bibitem`, numeração ou parágrafos. Posição do ano, aspas e pontuação ajudam a identificar os campos.
 
-1. **Avaliar a extração local.** Para texto livre, o parser procura títulos muito curtos, autores ausentes e campos que parecem ter sido misturados, como DOI dentro do título ou URL no lugar do veículo. Em PDF, quando a sequência de marcadores permite estimar a quantidade de entradas, o parser também compara essa contagem com os itens extraídos.
+1. **Avaliar a extração local.** Para texto livre, o parser procura títulos muito curtos, autores ausentes e campos que parecem ter sido misturados, como DOI dentro do título ou URL no lugar do veículo. Também sinaliza títulos que parecem trechos da lista de autores (por exemplo, `A.; SOUZA, M`) e autores incompletos ou agrupados. O separador local não quebra a referência nas iniciais dos nomes, o que cobre os formatos ABNT, IEEE, Vancouver e APA. Em PDF, quando a sequência de marcadores permite estimar a quantidade de entradas, o parser também compara essa contagem com os itens extraídos.
 2. **Pedir estruturação assistida quando necessário.** Com chave disponível, o parser usa até uma chamada da Interactions API e solicita JSON com esquema explícito. Quando a segmentação é aproveitável, envia em lote apenas as entradas incertas. Quando precisa recuperar a segmentação, envia a bibliografia isolada. A extração de um arquivo `.bib` é sempre local.
 3. **Validar antes de aproveitar a resposta.** O Python confere os tipos com Pydantic e verifica a ordem, a cobertura e a correspondência dos campos retornados com os trechos originais. Em uma revisão parcial, só substitui os itens aprovados. Se a API falhar ou a resposta for insuficiente, a versão local continua disponível. [Implementação do parser](src/aluc/agent/parser_agent.py)
 
@@ -119,6 +121,7 @@ A matriz abaixo segue a ordem de avaliação. Aplica-se a primeira condição sa
 | --- | --- |
 | Exceção de escopo sem confirmação completa | **Inconclusiva.** Normas, legislação, páginas web e certos livros, teses ou relatórios sem DOI podem ter cobertura limitada. A confirmação exige título forte, autoria alta, ano aceitável e DOI correspondente quando citado. |
 | DOI resolve para outra obra, com título comparável de baixa similaridade, sobrenomes avaliáveis sem interseção e ano fora da tolerância | **Alucinada.** O diagnóstico identifica um DOI cruzado e mostra a obra vinculada ao identificador. |
+| DOI cruzado cuja obra citada foi localizada por outro registro | **Suspeita.** A obra existe: a ação recomendada substitui o DOI citado pelo verificado, e a correção é anexada. |
 | DOI não localizado no Crossref e no Handle | **Suspeita.** A ação recomendada é conferir a transcrição do identificador. |
 | Autoria impossível de avaliar, candidato ausente ou similaridade de título baixa | **Inconclusiva.** Faltam evidências para identificar a obra. |
 | Nenhum sobrenome em comum | **Suspeita** de autoria incorreta se título forte e DOI correspondente identificam a obra. Nos demais casos, **inconclusiva**. |
@@ -126,6 +129,8 @@ A matriz abaixo segue a ordem de avaliação. Aplica-se a primeira condição sa
 | Ano fora da tolerância | **Suspeita.** O diagnóstico aponta a divergência temporal. |
 | Ano indeterminado ou DOI informado ainda sem resolução | **Inconclusiva.** A referência requer revisão. |
 | Título forte, autoria alta, ano aceitável e DOI correspondente quando citado | **Válida.** O registro atende aos critérios da auditoria. |
+
+Depois da matriz, um veredito alucinado ou inconclusivo, ou uma suspeita de autoria incorreta, passa a **Inconclusiva (Extração inconclusiva)** quando o título ou os autores extraídos não são confiáveis. Nesses casos, a falha na separação dos campos não serve como evidência de que a obra não existe. Quando o DOI citado resolve para uma obra dos mesmos autores e do mesmo ano, mas o título diverge, o diagnóstico aponta uma possível tradução ou subtítulo.
 
 Antes de aplicar a matriz, há uma verificação para DOI inicialmente ausente dos registros consultados. Com título de similaridade ≥ 98% e autoria alta, um candidato que traz o mesmo DOI pode confirmá-lo. Para PDF, aceita-se também uma única troca visual no sufixo (`1` por `i` ou `l`, ou `0` por `o`) se prefixo, comprimento e ano coincidem. O diagnóstico explica a troca e recomenda usar o DOI cadastrado. Quando os sufixos diferem por um único ponto, o título é forte e autoria e ano corroboram a obra, o relatório mantém o alerta sobre o identificador citado e apresenta o DOI alternativo.
 
@@ -136,7 +141,7 @@ Um DOI cruzado pode receber uma correção já na busca inicial se outro candida
 1. O Gemini recebe a citação estruturada, o registro que o auditor já conseguiu associar, quando disponível, as métricas e o veredito. A resposta estruturada informa o índice da referência, o provedor e o texto de cada consulta proposta.
 2. O Python aceita até duas consultas distintas por referência, com até 300 caracteres cada, e apenas nos provedores Crossref, OpenAlex e Semantic Scholar. Ele executa as buscas, registra o rastro e numera os candidatos retornados. Se o lote produzir candidatos, a segunda chamada ao Gemini escolhe pelos índices da referência e do candidato. Cada lote consome até duas chamadas.
 3. Para aceitar uma correção, o Python exige título forte, autoria alta, ano exato e compatibilidade de tipo e edição. Quando a citação informa veículo, o nome normalizado deve coincidir. Quando informa DOI, o candidato precisa ter DOI. Uma correção de DOI cruzado deve apresentar outro identificador. Se a busca inicial indicou empate entre DOIs, o candidato só pode ser aceito pelo DOI exato da citação.
-4. Nos casos de DOI cruzado, o relatório mantém o diagnóstico da citação original e apresenta a correção separadamente. Nos demais, recalcula as métricas e a matriz antes de aceitar o candidato. Uma correção verificada inclui o registro, a citação e uma entrada BibTeX para copiar. Pendências sem evidência suficiente continuam disponíveis para revisão. [Investigação e geração do BibTeX](src/aluc/agent/investigation.py)
+4. Nos casos de DOI cruzado, o relatório mantém o diagnóstico da citação original, rebaixa o veredito para suspeita e apresenta a correção separadamente. Nos demais, recalcula as métricas e a matriz antes de aceitar o candidato. Uma correção verificada inclui o registro, a citação e uma entrada BibTeX para copiar. Pendências sem evidência suficiente continuam disponíveis para revisão. [Investigação e geração do BibTeX](src/aluc/agent/investigation.py)
 
 ### 7. Ler e exportar o resultado
 

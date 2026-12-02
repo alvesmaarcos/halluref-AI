@@ -8,7 +8,9 @@ from typing import Callable, List, Optional
 from google import genai
 
 from aluc.agent.diagnosis import build_deterministic_explanation
-from aluc.agent.investigation import compatible_correction, investigate_references, make_correction
+from aluc.agent.investigation import (
+    compatible_correction, investigate_references, make_correction, wrong_doi_review,
+)
 from aluc.agent.parser_agent import SemanticReferenceParser, expected_numbered_references
 from aluc.agent.tools import ReferenceAuditToolkit
 from aluc.clients.crossref import CrossrefClient
@@ -20,8 +22,10 @@ from aluc.ingestion import extract_references_from_file
 from aluc.rules.metrics import compute_comparison_metrics, evaluate_decision_matrix
 from aluc.schemas import (
     AuditReport,
+    HallucinationCategory,
     ParsedReference,
     ReferenceAuditResult,
+    VerdictStatus,
 )
 
 class BibliographicAuditorAgent:
@@ -191,6 +195,10 @@ class BibliographicAuditorAgent:
                 "O registro oficial confirmou título, autoria e ano."
             )
             action = "Use o DOI cadastrado ao copiar a referência do PDF."
+        if category == HallucinationCategory.DOI_HIJACKING and correction is not None:
+            note, action = wrong_doi_review(ref, correction.registro)
+            verdict = VerdictStatus.SUSPEITA
+            diagnosis += note
         if failed_hosts:
             diagnosis += " Consultas incompletas em " + ", ".join(sorted(failed_hosts)) + "."
 

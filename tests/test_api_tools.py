@@ -320,6 +320,7 @@ def test_lookup_failures_keep_reference_in_review_and_report_progress():
         crossref_min_interval_sec=0,
         openalex_min_interval_sec=0,
         semantic_scholar_min_interval_sec=0,
+        rate_limit_backoff_sec=0,
     )
     http = PoliteHttpClient(cfg)
     http.close()
@@ -338,7 +339,8 @@ def test_lookup_failures_keep_reference_in_review_and_report_progress():
     assert result.falhas_consulta == ["api.crossref.org"]
 
 
-def test_hijacked_doi_correction_preserves_original_verdict(tmp_path):
+def test_hijacked_doi_with_verified_work_becomes_doi_review(tmp_path):
+    """A obra citada existe; apenas o DOI aponta para outra obra -> revisão, não alucinação."""
     path = tmp_path / "hijacked.bib"
     path.write_text(
         "@article{entry,title={Deep learning},"
@@ -367,11 +369,14 @@ def test_hijacked_doi_correction_preserves_original_verdict(tmp_path):
     report = agent.audit_file(path)
 
     result = report.resultados[0]
-    assert result.status_final == VerdictStatus.ALUCINADA
+    assert result.status_final == VerdictStatus.SUSPEITA
     assert result.categoria_taxonomia == HallucinationCategory.DOI_HIJACKING
     assert result.melhor_correspondencia_oficial.doi_oficial == "10.5555/swapped"
     assert result.correcao_verificada.registro.doi_oficial == "10.1038/nature14539"
     assert not agent.genai_client.calls  # A correção veio da cascata local.
+    assert "Marine algae in the Amazon" in result.diagnostico_explicativo
+    assert "10.1038/nature14539" in result.acao_recomendada
+    assert report.total_alucinado == 0
 
 
 def test_doi_case_and_pdf_transcription_are_handled_separately():
@@ -548,3 +553,39 @@ def test_assisted_search_updates_verdict_and_totals(tmp_path):
             assert result.melhor_correspondencia_oficial == candidate
             assert result.metricas.ano_aceitavel is True
             assert result.categoria_taxonomia == HallucinationCategory.NONE
+
+
+def test_semantic_scholar_key_is_sent_only_to_semantic_scholar_and_429_is_retried():
+    seen = []
+
+    def respond(request):
+        seen.append((request.url.host, request.headers.get("x-api-key")))
+        s2_calls = sum(host == "api.semanticscholar.org" for host, _ in seen)
+        if request.url.host == "api.semanticscholar.org" and s2_calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        return httpx.Response(200, json={"data": [], "message": {"items": []}})
+
+    cfg = AlucConfig(
+        semantic_scholar_api_key="s2-secret",
+        crossref_min_interval_sec=0,
+        openalex_min_interval_sec=0,
+        semantic_scholar_min_interval_sec=0,
+    )
+    http = PoliteHttpClient(cfg)
+    http.close()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        http._client = client
+        status, _ = http.get_json("https://api.semanticscholar.org/graph/v1/paper/search")
+        http.get_json("https://api.crossref.org/works")
+
+    assert status == 200
+    assert seen == [
+        ("api.semanticscholar.org", "s2-secret"),
+        ("api.semanticscholar.org", "s2-secret"),
+        ("api.crossref.org", None),
+    ]
+
+
+def test_semantic_scholar_key_is_read_from_environment(monkeypatch):
+    monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "  from-env  ")
+    assert AlucConfig.from_env().semantic_scholar_api_key == "from-env"
