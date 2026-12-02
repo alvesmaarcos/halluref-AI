@@ -72,7 +72,7 @@ PARSED_REFERENCES_JSON_SCHEMA: Dict[str, Any] = {
 _UPPER = "A-ZÀ-ÖØ-Ý"
 _INITIAL_BEFORE = re.compile(rf"(?:^|[\s.,;(\-])[{_UPPER}]$")
 _NAME_AFTER = re.compile(
-    rf"[{_UPPER}][\w'’\-]+(?:\s+[{_UPPER}][\w'’\-]+)?(?=\s*[,.;:]|\s+(?:and|e|&)\s|\s*$)"
+    rf"[{_UPPER}][\w'’\-]+(?:\s+[{_UPPER}][\w'’\-]+)?(?=\s*[,.;:]|\s+(?:and|e|&)\s|\s+et\s+al\b|\s*$)"
 )
 _AUTHOR_SEPARATOR = re.compile(
     r";"
@@ -182,7 +182,7 @@ def _heuristic_parse_plain_references(raw_block: str) -> List[ParsedReference]:
                 title = title[1:-1]
             year = int(author_year[1])
         elif quoted_title:
-            title = quoted_title.group(1).strip().rstrip(".")
+            title = quoted_title.group(1).strip().rstrip(".,")
             before_title = unnumbered[: quoted_title.start()].strip()
             after_title = unnumbered[quoted_title.end() :].strip()
         else:
