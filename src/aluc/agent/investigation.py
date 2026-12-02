@@ -13,7 +13,7 @@ from aluc.clients.http_client import observe_requests
 from aluc.clients.openalex import OpenAlexClient
 from aluc.clients.semantic_scholar import SemanticScholarClient
 from aluc.config import AlucConfig
-from aluc.rules.metrics import compute_comparison_metrics
+from aluc.rules.metrics import compute_comparison_metrics, evaluate_decision_matrix
 from aluc.schemas import (
     HallucinationCategory,
     OfficialWorkMetadata,
@@ -102,6 +102,58 @@ def _make_correction(work: OfficialWorkMetadata, index: int) -> VerifiedCorrecti
 
     body = ",\n".join(f"  {key} = {{{escape(value, key)}}}" for key, value in fields.items() if value)
     return VerifiedCorrection(registro=work, bibtex=f"@{entry_type}{{aluc{index},\n{body}\n}}")
+
+
+def _reclassify_after_verification(result: ReferenceAuditResult, work: OfficialWorkMetadata) -> None:
+    """Atualiza o veredito quando a investigação confirma que a obra citada existe.
+
+    A obra só chega aqui com título >= 85% e autoria ALTA, portanto a referência não é
+    inventada. Se o DOI citado diverge do registro verificado, a obra existe mas o DOI está
+    errado: o caso fica em revisão, como na regra de DOI 404 da matriz.
+    """
+    ref = result.referencia_extraida
+    previous = f"{result.status_final.value} ({result.categoria_taxonomia.value})"
+    previous_record = result.melhor_correspondencia_oficial
+    same_doi = bool(ref.doi) and ref.doi.strip().casefold() == (work.doi_oficial or "").strip().casefold()
+    metrics = compute_comparison_metrics(ref, work, "RESOLVIDO" if same_doi else "NAO_INFORMADO")
+
+    if ref.doi and not same_doi:
+        metrics = metrics.model_copy(update={"doi_status": result.metricas.doi_status})
+        verdict = VerdictStatus.SUSPEITA
+        category = (
+            result.categoria_taxonomia
+            if result.categoria_taxonomia in {
+                HallucinationCategory.DOI_HIJACKING, HallucinationCategory.DOI_FABRICATION
+            }
+            else HallucinationCategory.CONSULTA_INCONCLUSIVA
+        )
+        action = f"A obra existe. Substituir o DOI citado ({ref.doi}) pelo DOI verificado ({work.doi_oficial or 'sem DOI'})."
+    else:
+        verdict, category, action = evaluate_decision_matrix(metrics)
+
+    authors = ", ".join(work.autores_oficiais[:4]) + (" et al." if len(work.autores_oficiais) > 4 else "")
+    diagnosis = (
+        f"Reclassificada após investigação: a obra citada foi localizada na base {work.fonte_api} "
+        f"('{work.titulo_oficial}', {authors}, {work.ano_oficial or 's/d'}), com similaridade de título de "
+        f"{metrics.similaridade_titulo_pct:.1f}% e autoria ALTA. Veredito da auditoria local: {previous}."
+    )
+    if ref.doi and not same_doi:
+        target = (
+            f", que pertence a '{previous_record.titulo_oficial}'"
+            if previous_record and previous_record.doi_oficial
+            and previous_record.doi_oficial.casefold() == ref.doi.casefold()
+            else ""
+        )
+        diagnosis += f" O DOI citado ({ref.doi}{target}) não corresponde a essa obra."
+    elif verdict != VerdictStatus.VALIDA:
+        diagnosis += f" Ainda há divergência de metadados: {category.value}."
+
+    result.status_final = verdict
+    result.categoria_taxonomia = category
+    result.acao_recomendada = action
+    result.diagnostico_explicativo = diagnosis
+    result.metricas = metrics
+    result.melhor_correspondencia_oficial = work
 
 
 def investigate_references(
@@ -229,4 +281,5 @@ def investigate_references(
             continue
         result.correcao_verificada = _make_correction(work, result.indice)
         result.estado_investigacao = "Correção verificada"
+        _reclassify_after_verification(result, work)
     return 2

@@ -9,6 +9,7 @@ from google import genai
 
 from aluc.config import AlucConfig
 from aluc.ingestion.bib_extractor import parse_bibtex_entries_deterministic
+from aluc.rules.metrics import assess_authors_quality, assess_title_quality
 from aluc.schemas import ParsedReference, ReferenceType
 
 PARSER_SYSTEM_INSTRUCTION = """Você é um Parser Bibliográfico Acadêmico de alta precisão (RF03).
@@ -66,6 +67,46 @@ PARSED_REFERENCES_JSON_SCHEMA: Dict[str, Any] = {
     },
     "required": ["referencias"],
 }
+
+
+_UPPER = "A-ZÀ-ÖØ-Ý"
+_INITIAL_BEFORE = re.compile(rf"(?:^|[\s.,;(\-])[{_UPPER}]$")
+_NAME_AFTER = re.compile(
+    rf"[{_UPPER}][\w'’\-]+(?:\s+[{_UPPER}][\w'’\-]+)?(?=\s*[,.;:]|\s+(?:and|e|&)\s|\s*$)"
+)
+_AUTHOR_SEPARATOR = re.compile(
+    r";"
+    r"|\s+(?:and|e|&)\s+"
+    r"|,\s*(?:and|&)\s+"
+    r"|(?<=\.),\s*(?=[^\W\d_])"                      # 'LeCun, Y., Bengio, Y.'
+    rf"|,\s+(?=(?:[{_UPPER}]\.\s*)+[{_UPPER}][a-zà-ÿ])"  # 'Y. LeCun, Y. Bengio'
+    r"|,\s+(?=[A-Z][a-z]+\s+[A-Z])"                   # 'Kaiming He, Xiangyu Zhang'
+)
+
+
+def _split_reference_segments(text: str) -> List[str]:
+    """Divide a referência em segmentos por ponto final, sem quebrar nas iniciais dos nomes.
+
+    Um ponto após uma inicial ('J.') só separa segmentos quando o que vem depois não é outra
+    inicial, um conector ('and', 'e', '&') ou um sobrenome seguido de vírgula/ponto. Assim:
+    'SILVA, J. A.; SOUZA, M. B. Título...' (ABNT), 'K. He, ... and J. Sun. Título...' (IEEE)
+    e 'He K, ..., Sun J. Título...' (Vancouver) separam autores e título corretamente.
+    """
+    segments: List[str] = []
+    start = 0
+    for match in re.finditer(r"\.\s+", text):
+        if _INITIAL_BEFORE.search(text[:match.start()]):
+            after = text[match.end():]
+            if (
+                re.match(rf"[{_UPPER}]\.", after)
+                or re.match(r"(?:and|e)\s|&|[a-zà-ÿ]", after)
+                or _NAME_AFTER.match(after)
+            ):
+                continue
+        segments.append(text[start:match.start()].strip())
+        start = match.end()
+    segments.append(text[start:].strip())
+    return [segment for segment in segments if segment]
 
 
 def _heuristic_parse_plain_references(raw_block: str) -> List[ParsedReference]:
@@ -141,11 +182,7 @@ def _heuristic_parse_plain_references(raw_block: str) -> List[ParsedReference]:
             after_title = unnumbered[quoted_title.end() :].strip()
         else:
             # Divide por pontos: [0] = autores (ou autores + ano), [1] = título, [2] = veículo
-            segments = [
-                s.strip()
-                for s in re.split(r"\.\s+", unnumbered)
-                if s.strip()
-            ]
+            segments = _split_reference_segments(unnumbered)
             if len(segments) >= 2:
                 before_title = segments[0]
                 # Se o segundo segmento for apenas o ano (ex: "(2020)"), o título está no terceiro
@@ -166,9 +203,9 @@ def _heuristic_parse_plain_references(raw_block: str) -> List[ParsedReference]:
         before_title = re.sub(r"(?:\s|[-–—])+(?:18|19|20)\d{2}[a-z]?$", "", before_title.strip().rstrip(".,:"))
         before_title = before_title.strip().rstrip(".,:-–—")
         authors = [
-            a.strip().rstrip(",")
-            for a in re.split(r";|\s+and\s+|\s+e\s+|,\s+(?=[A-Z][a-z]+\s+[A-Z])", before_title)
-            if a.strip() and not re.fullmatch(r"\d{4}", a.strip())
+            a.strip().strip(",&").strip()
+            for a in _AUTHOR_SEPARATOR.split(before_title)
+            if a.strip(" ,&") and not re.fullmatch(r"\d{4}", a.strip())
         ]
 
         venue = after_title.split(".")[0].strip() if after_title else None
@@ -228,7 +265,12 @@ class SemanticReferenceParser:
 
         local = _heuristic_parse_plain_references(raw_references_block)
         expected = expected_numbered_references(raw_references_block) if source_format.upper() == "PDF" else None
-        complete = local and all(ref.titulo and ref.autores for ref in local)
+        complete = local and all(
+            ref.titulo and ref.autores
+            and not assess_title_quality(ref.titulo)
+            and not assess_authors_quality(ref.autores)
+            for ref in local
+        )
         if not self.client or (complete and (expected is None or len(local) >= expected)):
             return local
 

@@ -10,7 +10,7 @@ from aluc.clients.openalex import OpenAlexClient
 from aluc.clients.semantic_scholar import SemanticScholarClient
 from aluc.config import AlucConfig
 from aluc.rules.metrics import (
-    calculate_title_similarity,
+    classify_doi_correspondence,
     compute_comparison_metrics,
     evaluate_decision_matrix,
 )
@@ -198,7 +198,18 @@ class ReferenceAuditToolkit:
             metrics.doi_status = "CRUZADO_HIJACKED"
             metrics.doi_resolvido = True
 
-        if candidate is not None:
+        # Um DOI confirmado pela autoria só cede lugar a um candidato com título e autoria fortes.
+        doi_work_locked = (
+            self.doi_resolution_status == "VALIDO_CORRESPONDENTE"
+            and self.best_candidate is not None
+            and self.best_candidate is self.doi_resolved_work
+            and candidate is not self.doi_resolved_work
+            and not (
+                metrics.similaridade_titulo_pct >= 85.0
+                and metrics.correspondencia_autoria == "ALTA"
+            )
+        )
+        if candidate is not None and not doi_work_locked:
             if self.best_candidate is None or self._candidate_rank_key(
                 metrics
             ) > self._candidate_rank_key(self.best_metrics):
@@ -224,13 +235,7 @@ class ReferenceAuditToolkit:
 
         if status == "RESOLVIDO" and work is not None:
             self.doi_resolved_work = work
-            sim = calculate_title_similarity(
-                self.reference.titulo, work.titulo_oficial
-            )
-            if sim < 60.0:
-                self.doi_resolution_status = "CRUZADO_HIJACKED"
-            else:
-                self.doi_resolution_status = "VALIDO_CORRESPONDENTE"
+            self.doi_resolution_status = classify_doi_correspondence(self.reference, work)
             metrics = self._update_best_state(work)
             verdict, category, action = evaluate_decision_matrix(metrics)
 

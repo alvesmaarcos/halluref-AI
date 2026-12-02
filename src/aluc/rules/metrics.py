@@ -19,6 +19,7 @@ from aluc.schemas import (
 # Sufixos familiares que não são o sobrenome principal quando isolados no fim do nome
 SUFFIX_TOKENS = {"jr", "junior", "filho", "neto", "sobrinho", "ii", "iii", "iv", "sr"}
 ET_AL_TOKENS = {"et al", "et al.", "others"}
+DOI_RESOLVED_STATUSES = {"VALIDO_CORRESPONDENTE", "CRUZADO_HIJACKED", "RESOLVIDO_SEM_COMPARACAO"}
 
 
 def normalize_text(text: str) -> str:
@@ -93,6 +94,13 @@ def extract_surname(author_name: str) -> str:
         if len(tokens) > 1 and tokens[-1] in SUFFIX_TOKENS:
             return tokens[-2]
         return tokens[-1]
+
+    # Caso Vancouver 'Sobrenome AB' (iniciais maiúsculas sem ponto após o sobrenome)
+    raw_tokens = cleaned.split()
+    if len(raw_tokens) > 1 and re.fullmatch(r"[A-ZÀ-Ý]{1,3}", raw_tokens[-1]):
+        tokens = normalize_text(" ".join(raw_tokens[:-1])).split()
+        if tokens:
+            return tokens[-1]
 
     # Caso 'Nome Do Meio Sobrenome'
     tokens = normalize_text(cleaned).split()
@@ -236,6 +244,59 @@ def evaluate_year_tolerance(
     return diff, (diff <= 2)
 
 
+_AUTHOR_LIKE_TITLE = re.compile(r"^[^\W\d_][\w'’\-]*,\s*(?:[A-ZÀ-Ý]\.?\s*)+$")
+
+
+def assess_title_quality(title: str) -> Optional[str]:
+    """Retorna o motivo pelo qual o título extraído não é confiável, ou None se parecer um título.
+
+    Um título mal separado (ex.: 'He, X' ou 'A.; SOUZA, M') produz buscas sem resultado e,
+    sem este filtro, seria tomado como evidência de referência inexistente.
+    """
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return "título não extraído"
+    if ";" in cleaned or re.match(r"^[A-ZÀ-Ý]\.(?:\s|;|,|$)", cleaned):
+        return "o título extraído contém parte da lista de autores"
+    if _AUTHOR_LIKE_TITLE.match(cleaned):
+        return "o título extraído tem formato de nome de autor"
+    if not re.search(r"[^\W\d_]{3,}", cleaned):
+        return "o título extraído não contém palavras"
+    return None
+
+
+def assess_authors_quality(authors: List[str]) -> Optional[str]:
+    """Retorna o motivo pelo qual a lista de autores extraída não é confiável, ou None."""
+    for author in authors:
+        letters = re.sub(r"[^\w]|\d|_", "", author)
+        if normalize_text(author) in ET_AL_TOKENS or "et al" in normalize_text(author):
+            continue
+        if len(letters) < 2:
+            return f"autor extraído incompleto ('{author}')"
+        if author.count(",") >= 3 or re.search(r"\s&\s|\band\b", author) or re.search(r"\d", author):
+            return f"vários autores extraídos como um só ('{author[:60]}')"
+    return None
+
+
+def classify_doi_correspondence(ref: ParsedReference, work: OfficialWorkMetadata) -> str:
+    """Decide se o registro vinculado ao DOI corresponde à obra citada (RN01 Critério 2).
+
+    Título divergente sozinho não prova sequestro: traduções (comum no SciELO), subtítulos e
+    erros de extração também reduzem a similaridade. O DOI só é considerado cruzado quando
+    o título diverge e a autoria também não confirma a obra.
+    """
+    if calculate_title_similarity(ref.titulo, work.titulo_oficial) >= 60.0:
+        return "VALIDO_CORRESPONDENTE"
+    authors = evaluate_author_intersection(ref.autores, work.autores_oficiais)
+    _, year_ok = evaluate_year_tolerance(ref.ano, work.ano_oficial)
+    if authors["primeiro_autor_coincide"] and authors["correspondencia_autoria"] in {"ALTA", "PARCIAL"} \
+            and year_ok is not False:
+        return "VALIDO_CORRESPONDENTE"
+    if authors["correspondencia_autoria"] == "NAO_AVALIADO" and not work.titulo_oficial.strip():
+        return "RESOLVIDO_SEM_COMPARACAO"
+    return "CRUZADO_HIJACKED"
+
+
 def evaluate_scope_exception_rn05(ref: ParsedReference) -> Tuple[bool, Optional[str]]:
     """Verifica se a referência se enquadra nas Exceções de Escopo da RN05:
     Normas técnicas (ISO, ABNT, NBR, IEEE), legislação, páginas web (@misc / URLs),
@@ -323,6 +384,13 @@ def compute_comparison_metrics(
 ) -> ComparisonMetrics:
     """Consolida todas as métricas das regras RN01 a RN05 entre a referência citada e um candidato oficial."""
     is_rn05, reason_rn05 = evaluate_scope_exception_rn05(ref)
+    title_issue = assess_title_quality(ref.titulo)
+    authors_issue = assess_authors_quality(ref.autores)
+    extraction = {
+        "titulo_confiavel": title_issue is None,
+        "autores_confiaveis": authors_issue is None,
+        "motivo_extracao": "; ".join(i for i in (title_issue, authors_issue) if i) or None,
+    }
 
     if official is None:
         return ComparisonMetrics(
@@ -341,6 +409,7 @@ def compute_comparison_metrics(
             ano_aceitavel=None,
             excecao_escopo_rn05=is_rn05,
             motivo_rn05=reason_rn05,
+            **extraction,
         )
 
     sim_pct = calculate_title_similarity(ref.titulo, official.titulo_oficial)
@@ -351,14 +420,11 @@ def compute_comparison_metrics(
     # Atualiza status do DOI se foi resolvido
     doi_status = doi_resolution_status
     if ref.doi and doi_status == "RESOLVIDO":
-        if sim_pct < 60.0:
-            doi_status = "CRUZADO_HIJACKED"
-        else:
-            doi_status = "VALIDO_CORRESPONDENTE"
+        doi_status = classify_doi_correspondence(ref, official)
 
     return ComparisonMetrics(
         doi_informado=ref.doi,
-        doi_resolvido=(doi_status in {"VALIDO_CORRESPONDENTE", "CRUZADO_HIJACKED"}),
+        doi_resolvido=(doi_status in DOI_RESOLVED_STATUSES),
         doi_status=doi_status,
         similaridade_titulo_pct=sim_pct,
         faixa_similaridade_titulo=sim_tier,
@@ -372,6 +438,7 @@ def compute_comparison_metrics(
         ano_aceitavel=year_ok,
         excecao_escopo_rn05=is_rn05,
         motivo_rn05=reason_rn05,
+        **extraction,
     )
 
 
@@ -381,7 +448,34 @@ def evaluate_decision_matrix(
     """Aplica a Matriz de Decisão (Seção 4 do DRS) sobre as métricas consolidadas.
 
     Retorna (status_final, categoria_taxonomia, acao_recomendada).
+
+    Um veredito ALUCINADA que depende de um campo mal extraído é rebaixado para revisão
+    manual: a falha da extração não é evidência de que a referência foi fabricada.
     """
+    verdict, category, action = _apply_decision_rules(metrics)
+    if verdict != VerdictStatus.ALUCINADA:
+        return verdict, category, action
+    depends_on_title = category in {
+        HallucinationCategory.GHOST_REFERENCE, HallucinationCategory.DOI_HIJACKING
+    }
+    depends_on_authors = category == HallucinationCategory.CHIMERA or (
+        category == HallucinationCategory.GHOST_REFERENCE
+        and metrics.similaridade_titulo_pct >= 60.0
+    )
+    if (depends_on_title and not metrics.titulo_confiavel) or (
+        depends_on_authors and not metrics.autores_confiaveis
+    ):
+        return (
+            VerdictStatus.SUSPEITA,
+            HallucinationCategory.EXTRACAO_INCONCLUSIVA,
+            "Conferir a referência no documento: título ou autores não foram separados com segurança.",
+        )
+    return verdict, category, action
+
+
+def _apply_decision_rules(
+    metrics: ComparisonMetrics,
+) -> Tuple[VerdictStatus, HallucinationCategory, str]:
     # 1. RN01 Critério 2: DOI Cruzado (Hijacked) -> ALUCINADA
     if metrics.doi_status == "CRUZADO_HIJACKED":
         return (
@@ -399,6 +493,28 @@ def evaluate_decision_matrix(
             VerdictStatus.ALUCINADA,
             HallucinationCategory.DOI_FABRICATION,
             "Remover a referência do artigo ou substituir por uma fonte real verificada.",
+        )
+
+    # 2b. DOI resolvido para uma obra dos mesmos autores, mas com título divergente
+    # (tradução, subtítulo ou erro de extração): a obra existe, os metadados divergem.
+    if (
+        metrics.doi_status == "VALIDO_CORRESPONDENTE"
+        and metrics.similaridade_titulo_pct < 85.0
+        and metrics.primeiro_autor_coincide
+    ):
+        return (
+            VerdictStatus.SUSPEITA,
+            HallucinationCategory.PARTIAL_TITLE_OR_METADATA,
+            "O DOI corresponde a uma obra dos mesmos autores, mas o título citado diverge. "
+            "Verificar tradução, subtítulo ou erro de extração.",
+        )
+
+    # 2c. DOI existe, mas o registro não tem título nem autores para comparar
+    if metrics.doi_status == "RESOLVIDO_SEM_COMPARACAO" and metrics.similaridade_titulo_pct < 85.0:
+        return (
+            VerdictStatus.SUSPEITA,
+            HallucinationCategory.CONSULTA_INCONCLUSIVA,
+            "O DOI existe, mas o registro não traz metadados para comparação. Verificar manualmente.",
         )
 
     # 3. RN05: Exceções de Escopo (normas ISO/ABNT, legislação, sites web, monografias/livros locais)

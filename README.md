@@ -27,6 +27,8 @@ python -m venv .venv
 
 ### 2. Configurar variáveis de ambiente
 Para ativar a assistência do Gemini, copie `.env.example` para `.env` e informe sua `GEMINI_API_KEY` (Google AI Studio). A auditoria em Python também funciona sem essa configuração.
+
+Recomenda-se também informar `SEMANTIC_SCHOLAR_API_KEY` (gratuita, solicitada em https://www.semanticscholar.org/product/api#api-key). Sem ela, o Semantic Scholar bloqueia consultas por limite de taxa (HTTP 429) com frequência, e as referências afetadas ficam como "Consulta incompleta" em vez de receberem um veredito. Respostas 429 são repetidas automaticamente até duas vezes.
 ```powershell
 Copy-Item .env.example .env
 ```

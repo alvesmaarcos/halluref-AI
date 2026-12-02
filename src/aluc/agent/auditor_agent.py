@@ -38,6 +38,34 @@ def build_deterministic_explanation(
     cited_authors_str = ", ".join(ref.autores) if ref.autores else "Não informados"
     cited_year_str = str(ref.ano) if ref.ano else "s/d"
 
+    if category == HallucinationCategory.EXTRACAO_INCONCLUSIVA:
+        return (
+            f"Extração inconclusiva: {metrics.motivo_extracao}. Título extraído: '{ref.titulo}'; "
+            f"autores extraídos: [{cited_authors_str}]. A falta de correspondência nas bases pode "
+            f"decorrer da separação incorreta dos campos da referência, e não de uma obra inexistente. "
+            f"Trecho original: '{ref.texto_original[:300]}'."
+        )
+
+    if (
+        category == HallucinationCategory.PARTIAL_TITLE_OR_METADATA
+        and metrics.doi_status == "VALIDO_CORRESPONDENTE"
+        and metrics.faixa_similaridade_titulo == "BAIXA"
+        and official is not None
+    ):
+        off_authors = ", ".join(official.autores_oficiais[:4]) or "Não informados"
+        return (
+            f"Título divergente com DOI correspondente (RN01/RN03): o DOI {ref.doi} resolve para "
+            f"'{official.titulo_oficial}' ({off_authors}, {official.ano_oficial}) na base {official.fonte_api}. "
+            f"A autoria e o ano confirmam a obra, mas o título citado ('{ref.titulo}') tem similaridade de "
+            f"{metrics.similaridade_titulo_pct:.1f}%. Possível tradução, subtítulo ou erro de extração."
+        )
+
+    if category == HallucinationCategory.CONSULTA_INCONCLUSIVA and metrics.doi_status == "RESOLVIDO_SEM_COMPARACAO":
+        return (
+            f"O DOI {ref.doi} está registrado, mas o registro oficial não traz título nem autores para "
+            f"comparação, e a busca textual não confirmou a obra '{ref.titulo}'."
+        )
+
     if category == HallucinationCategory.DOI_HIJACKING and official is not None:
         off_authors = ", ".join(official.autores_oficiais[:4]) or "Não informados"
         return (

@@ -14,6 +14,7 @@ class AlucConfig:
     """Configuração central do Agente ALUC."""
 
     gemini_api_key: str = ""
+    semantic_scholar_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
     seed: int = 0
     thinking_level: str = "low"
@@ -22,6 +23,10 @@ class AlucConfig:
     openalex_min_interval_sec: float = 0.25
     semantic_scholar_min_interval_sec: float = 1.0
     http_timeout_sec: float = 15.0
+    # Novas tentativas quando a API responde 429 (limite de taxa atingido)
+    rate_limit_retries: int = 2
+    rate_limit_backoff_sec: float = 2.0
+    rate_limit_max_wait_sec: float = 30.0
 
     @classmethod
     def from_env(
@@ -44,6 +49,7 @@ class AlucConfig:
         return cls(
             gemini_api_key=api_key,
             gemini_model=model,
+            semantic_scholar_api_key=(os.getenv("SEMANTIC_SCHOLAR_API_KEY") or "").strip(),
         )
 
     @property

@@ -77,6 +77,7 @@ class HallucinationCategory(str, Enum):
 
     NONE = "Nenhuma (Referência Íntegra)"
     CONSULTA_INCONCLUSIVA = "Consulta incompleta (Revisão Manual)"
+    EXTRACAO_INCONCLUSIVA = "Extração inconclusiva (Revisão Manual)"
     GHOST_REFERENCE = "Invenção Total (Ghost Reference)"
     CHIMERA = "Referência Quimera (Mosaico de Metadados)"
     DOI_FABRICATION = "Invenção de DOI (DOI Inexistente / 404)"
@@ -105,7 +106,8 @@ class ComparisonMetrics(BaseModel):
 
     doi_informado: Optional[str] = None
     doi_resolvido: bool = False
-    doi_status: str = "NAO_INFORMADO"  # NAO_INFORMADO | VALIDO_CORRESPONDENTE | INEXISTENTE_404 | CRUZADO_HIJACKED
+    # NAO_INFORMADO | VALIDO_CORRESPONDENTE | INEXISTENTE_404 | CRUZADO_HIJACKED | RESOLVIDO_SEM_COMPARACAO
+    doi_status: str = "NAO_INFORMADO"
     similaridade_titulo_pct: float = 0.0
     faixa_similaridade_titulo: str = "NAO_ENCONTRADO"  # FORTE (>=85%) | PARCIAL (60-84%) | BAIXA (<60%)
     correspondencia_autoria: str = "SEM_INTERSECAO"    # ALTA | PARCIAL | SEM_INTERSECAO | NAO_AVALIADO
@@ -118,6 +120,9 @@ class ComparisonMetrics(BaseModel):
     ano_aceitavel: Optional[bool] = None
     excecao_escopo_rn05: bool = False
     motivo_rn05: Optional[str] = None
+    titulo_confiavel: bool = True
+    autores_confiaveis: bool = True
+    motivo_extracao: Optional[str] = None
 
 
 class ToolCallTrace(BaseModel):
