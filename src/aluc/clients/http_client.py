@@ -85,6 +85,7 @@ class PoliteHttpClient:
         is_doi_lookup = (
             (host == "api.crossref.org" and parsed.path.startswith("/works/"))
             or (host == "doi.org" and parsed.path.startswith("/api/handles/"))
+            or host == "api.datacite.org"
         )
         if observe and not (status == 404 and is_doi_lookup):
             observe(host, status)

@@ -44,19 +44,20 @@ with st.sidebar:
         "GEMINI_API_KEY (Google AI Studio)",
         value=env_cfg.gemini_api_key,
         type="password",
-        help="Chave opcional para extração assistida e investigação em lote. Até três chamadas por documento.",
+        help="Chave opcional para extração assistida e investigação em lote. Até uma chamada de extração e duas por lote de dez referências elegíveis.",
     )
     model_input = st.selectbox(
-        "Modelo Gemini (Interactions API)",
+        "Modelo Gemini para investigação",
         options=["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-argon"],
         index=0,
     )
+    st.caption(f"Extração assistida: {env_cfg.gemini_parser_model}")
 
     st.divider()
     st.markdown("### 📋 Critérios de Auditoria Ativos")
     st.caption(
         "- **Validação de DOI:** Resolução prioritária de DOI (detecção de erro 404 e DOI cruzado)\n"
-        "- **Similaridade de Título:** ≥ 85% forte, de 60% a menos de 85% parcial e abaixo de 60% ausente\n"
+        "- **Similaridade de Título:** ≥ 85% forte, de 60% a menos de 85% parcial e abaixo de 60% baixa\n"
         "- **Interseção de Autoria:** Validação dos sobrenomes dos autores (anti-quimera)\n"
         "- **Tolerância Temporal:** Diferença aceitável de até dois anos\n"
         "- **Exceções de Escopo:** Normas técnicas (ABNT/ISO), leis, URLs e literatura cinzenta\n"
@@ -151,10 +152,11 @@ if last_run is not None:
 
     # Resumo Quantitativo
     st.subheader("📊 Resumo Quantitativo da Auditoria")
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Total Analisado", report.total_analisado)
     m2.metric("✅ Válidas", report.total_valido)
     m3.metric("⚠️ Suspeitas (Revisar)", report.total_suspeito)
+    m5.metric("Inconclusivas", report.total_inconclusivo)
     m4.metric("🚨 Alucinadas", report.total_alucinado)
     st.caption(report.gemini_summary)
 
@@ -272,8 +274,10 @@ if last_run is not None:
                         if off.doi_oficial
                         else "- **DOI Oficial:** —"
                     )
+                elif res.candidato_nao_confirmado:
+                    st.caption(f"Candidato sem confirmação: {res.candidato_nao_confirmado.titulo_oficial}")
                 else:
-                    st.warning("Nenhum registro compatível encontrado nas bases consultadas.")
+                    st.warning("Nenhum registro confirmado nas bases consultadas.")
 
             st.caption(
                 f"Métricas Calculadas: Similaridade de Título = {m.similaridade_titulo_pct:.1f}% ({m.faixa_similaridade_titulo}) | "

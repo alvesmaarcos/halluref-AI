@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Callable, List, Optional
 from google import genai
 
-from aluc.agent.investigation import investigate_references
+from aluc.agent.diagnosis import build_deterministic_explanation
+from aluc.agent.investigation import compatible_correction, investigate_references, make_correction
 from aluc.agent.parser_agent import SemanticReferenceParser, expected_numbered_references
 from aluc.agent.tools import ReferenceAuditToolkit
 from aluc.clients.crossref import CrossrefClient
@@ -16,125 +17,12 @@ from aluc.clients.openalex import OpenAlexClient
 from aluc.clients.semantic_scholar import SemanticScholarClient
 from aluc.config import AlucConfig
 from aluc.ingestion import extract_references_from_file
-from aluc.rules.metrics import evaluate_decision_matrix
+from aluc.rules.metrics import compute_comparison_metrics, evaluate_decision_matrix
 from aluc.schemas import (
     AuditReport,
-    ComparisonMetrics,
-    HallucinationCategory,
-    OfficialWorkMetadata,
     ParsedReference,
     ReferenceAuditResult,
-    VerdictStatus,
 )
-
-def build_deterministic_explanation(
-    ref: ParsedReference,
-    official: Optional[OfficialWorkMetadata],
-    metrics: ComparisonMetrics,
-    verdict: VerdictStatus,
-    category: HallucinationCategory,
-) -> str:
-    """Constrói um diagnóstico explicativo detalhado (RF05) baseado nas evidências coletadas pelas tools."""
-    cited_authors_str = ", ".join(ref.autores) if ref.autores else "Não informados"
-    cited_year_str = str(ref.ano) if ref.ano else "s/d"
-
-    if category == HallucinationCategory.DOI_HIJACKING and official is not None:
-        off_authors = ", ".join(official.autores_oficiais[:4]) or "Não informados"
-        return (
-            f"Sequestro de DOI (DOI Cruzado - RN01 Critério 2): O DOI informado ({ref.doi}) é válido na base "
-            f"{official.fonte_api}, porém pertence a uma obra completamente diferente: "
-            f"'{official.titulo_oficial}' ({off_authors}, {official.ano_oficial}). "
-            f"A similaridade entre o título citado ('{ref.titulo}') e o título oficial vinculado ao DOI é de apenas "
-            f"{metrics.similaridade_titulo_pct:.1f}% (< 60%)."
-        )
-
-    if category == HallucinationCategory.DOI_FABRICATION:
-        if (
-            metrics.similaridade_titulo_pct < 85.0
-            or metrics.correspondencia_autoria == "SEM_INTERSECAO"
-        ):
-            return (
-                f"Invenção de DOI e Obra Fantasma (RN01 Critério 1): O DOI citado ({ref.doi}) retornou erro "
-                f"'404 Not Found' nas APIs do Crossref e do doi.org (não está registrado em nenhuma agência), "
-                f"e a busca textual pelo título '{ref.titulo}' também não encontrou correspondência válida "
-                f"com autoria compatível (melhor similaridade bruta: {metrics.similaridade_titulo_pct:.1f}%)."
-            )
-        off_authors = (
-            ", ".join(official.autores_oficiais[:4]) if official else "Autores oficiais"
-        )
-        return (
-            f"DOI Inexistente (RN01 Critério 1): A obra '{ref.titulo}' foi localizada por busca textual "
-            f"({off_authors}, {official.ano_oficial if official else 's/d'}), porém o DOI informado no texto "
-            f"({ref.doi}) retorna '404 Not Found' no Crossref e doi.org."
-        )
-
-    if category == HallucinationCategory.UNVERIFIABLE_GREY_LITERATURE:
-        return (
-            f"Exceção de Escopo (RN05 — {metrics.motivo_rn05}): A referência '{ref.titulo}' não foi localizada "
-            f"nas APIs indexadas de artigos científicos (Crossref, OpenAlex e Semantic Scholar), mas apresenta "
-            f"características de literatura cinzenta, norma técnica, legislação, livro local ou página web. "
-            f"Classificada como Não Verificável Automaticamente para revisão manual."
-        )
-
-    if category == HallucinationCategory.GHOST_REFERENCE:
-        return (
-            f"Invenção Total (Ghost Reference — RN02): Após consulta em cascata no Crossref, OpenAlex e "
-            f"Semantic Scholar, nenhuma obra publicada corresponde ao título '{ref.titulo}' "
-            f"(melhor similaridade encontrada: {metrics.similaridade_titulo_pct:.1f}%, inferior ao limiar mínimo de 60%). "
-            f"Padrão típico de referência fabricada por modelo de linguagem."
-        )
-
-    if category == HallucinationCategory.CHIMERA and official is not None:
-        off_authors = ", ".join(official.autores_oficiais) or "Não informados"
-        return (
-            f"Referência Quimera / Atribuição Falsa de Autoria (RN03): O título '{official.titulo_oficial}' "
-            f"existe na base {official.fonte_api} (similaridade de {metrics.similaridade_titulo_pct:.1f}%), "
-            f"mas pertence aos autores [{off_authors}] ({official.ano_oficial}), e não aos autores "
-            f"[{cited_authors_str}] ({cited_year_str}) citados no documento (0% de interseção nos sobrenomes)."
-        )
-
-    if category == HallucinationCategory.VENUE_OR_YEAR_DISTORTION and official is not None:
-        return (
-            f"Distorção Temporal (RN04): O artigo '{official.titulo_oficial}' e seus autores coincidem com o "
-            f"registro oficial na base {official.fonte_api} (similaridade de {metrics.similaridade_titulo_pct:.1f}%), "
-            f"porém o ano citado no documento ({cited_year_str}) diverge em {metrics.diferenca_ano} anos do ano oficial "
-            f"de publicação ({official.ano_oficial}), excedendo a tolerância máxima de 2 anos."
-        )
-
-    if category == HallucinationCategory.PARTIAL_TITLE_OR_METADATA and official is not None:
-        off_authors = ", ".join(official.autores_oficiais[:4]) or "Não informados"
-        if metrics.faixa_similaridade_titulo == "PARCIAL":
-            return (
-                f"Correspondência Parcial de Título (RN02): Foi encontrada a obra '{official.titulo_oficial}' "
-                f"({off_authors}, {official.ano_oficial}) na base {official.fonte_api} com similaridade de "
-                f"{metrics.similaridade_titulo_pct:.1f}% (faixa entre 60% e 84%). Recomenda-se revisar se houve "
-                f"truncamento de subtítulo ou erro de extração."
-            )
-        return (
-            f"Correspondência Parcial de Autoria (RN03): O título '{official.titulo_oficial}' foi confirmado "
-            f"({metrics.similaridade_titulo_pct:.1f}% na base {official.fonte_api}), mas a lista de autores citada "
-            f"[{cited_authors_str}] apresenta correspondência apenas parcial com a autoria oficial [{off_authors}] "
-            f"(primeiro autor coincide: {'Sim' if metrics.primeiro_autor_coincide else 'Não'}; "
-            f"interseção dos demais: {metrics.intersecao_demais_autores_pct:.0f}%)."
-        )
-
-    if verdict == VerdictStatus.VALIDA and official is not None:
-        off_authors = ", ".join(official.autores_oficiais[:4])
-        if len(official.autores_oficiais) > 4:
-            off_authors += " et al."
-        year_note = (
-            f"diferença temporal de {metrics.diferenca_ano} ano(s) dentro da tolerância RN04"
-            if (metrics.diferenca_ano or 0) > 0
-            else "ano exato confirmado"
-        )
-        return (
-            f"Referência íntegra validada na base {official.fonte_api}: '{official.titulo_oficial}' "
-            f"({off_authors}, {official.ano_oficial}). Similaridade de título: {metrics.similaridade_titulo_pct:.1f}% "
-            f"(>= 85%), correspondência de autoria ALTA e {year_note}."
-        )
-
-    return "Auditoria concluída conforme regras RN01 a RN05."
-
 
 class BibliographicAuditorAgent:
     """Orquestra a extração, a auditoria e a investigação bibliográfica."""
@@ -166,13 +54,29 @@ class BibliographicAuditorAgent:
                 ),
             )
 
-    def _ensure_cascade_executed(self, toolkit: ReferenceAuditToolkit, notify: Callable[[str], None]) -> None:
+    def _ensure_cascade_executed(self, toolkit: ReferenceAuditToolkit, notify: Callable[[str], None], failed_hosts: set[str]) -> None:
+        def query(method, value):
+            errors = set()
+
+            def observe(host: str, status: int | None) -> None:
+                if status is None:
+                    notify(f"Aguardando resposta de {host}…")
+                elif status >= 400:
+                    failed_hosts.add(host)
+                    errors.add(f"{host} HTTP {status}")
+                    notify(f"Consulta a {host} falhou (HTTP {status}).")
+
+            with observe_requests(observe):
+                method(value)
+            if errors:
+                trace = toolkit.traces[-1]
+                if not trace.candidates_found:
+                    trace.summary_result = "Consulta incompleta."
+                trace.summary_result += " Falha nesta operação: " + ", ".join(sorted(errors)) + "."
+
         if toolkit.reference.doi:
             notify("Resolvendo DOI no Crossref…")
-            toolkit.resolve_doi_tool(toolkit.reference.doi)
-
-        if toolkit.doi_resolution_status == "CRUZADO_HIJACKED":
-            return
+            query(toolkit.resolve_doi_tool, toolkit.reference.doi)
 
         # RF04: Se ainda não encontrou correspondência forte (>= 85%) com autoria ALTA, segue a cascata
         def _needs_more_search() -> bool:
@@ -181,21 +85,28 @@ class BibliographicAuditorAgent:
             if (
                 toolkit.best_metrics.similaridade_titulo_pct >= 85.0
                 and toolkit.best_metrics.correspondencia_autoria == "ALTA"
+                and toolkit.best_metrics.ano_aceitavel is True
+                and len(toolkit.tied_dois) <= 1
+                and (not toolkit.reference.doi or toolkit.best_metrics.doi_resolvido)
             ):
                 return False
             return True
 
         if _needs_more_search():
             notify("Buscando pelo título em Crossref…")
-            toolkit.search_crossref_tool(toolkit.reference.titulo)
+            query(toolkit.search_crossref_tool, toolkit.reference.titulo)
+            if (_needs_more_search() and toolkit.reference.veiculo
+                    and len(toolkit.reference.titulo.split()) <= 3
+                    and len(toolkit.reference.veiculo.split()) >= 4):
+                query(toolkit.search_crossref_tool, f"{toolkit.reference.titulo} {toolkit.reference.veiculo}")
 
         if _needs_more_search():
             notify("Buscando pelo título em OpenAlex…")
-            toolkit.search_openalex_tool(toolkit.reference.titulo)
+            query(toolkit.search_openalex_tool, toolkit.reference.titulo)
 
         if _needs_more_search():
             notify("Buscando pelo título em Semantic Scholar…")
-            toolkit.search_semantic_scholar_tool(toolkit.reference.titulo)
+            query(toolkit.search_semantic_scholar_tool, toolkit.reference.titulo)
 
     def audit_single_reference(
         self, index: int, ref: ParsedReference,
@@ -212,28 +123,45 @@ class BibliographicAuditorAgent:
 
         failed_hosts: set[str] = set()
 
-        def observe(host: str, status: int | None) -> None:
-            if status is None:
-                notify(f"Aguardando resposta de {host}…")
-            elif status >= 400:
-                failed_hosts.add(host)
-                notify(f"Consulta a {host} falhou (HTTP {status}). Prosseguindo com as evidências disponíveis.")
-
-        with observe_requests(observe):
-            self._ensure_cascade_executed(toolkit, notify)
+        self._ensure_cascade_executed(toolkit, notify, failed_hosts)
 
         metrics = toolkit.best_metrics
         official = toolkit.best_candidate or toolkit.doi_resolved_work
+        correction = None
+        if (toolkit.doi_resolution_status == "CRUZADO_HIJACKED" and toolkit.doi_resolved_work
+                and metrics.doi_status != "VALIDO_CORRESPONDENTE"):
+            if (official and official.doi_oficial and ref.doi
+                    and official.doi_oficial.casefold() != ref.doi.casefold()
+                    and compatible_correction(ref, official)):
+                correction = make_correction(official, index)
+            official = toolkit.doi_resolved_work
+            metrics = compute_comparison_metrics(ref, official, "RESOLVIDO")
+        ambiguous = len(toolkit.tied_dois) > 1 and toolkit.doi_resolution_status != "CRUZADO_HIJACKED"
+        if ambiguous:
+            official = None
+            metrics = compute_comparison_metrics(ref, None, toolkit.doi_resolution_status)
+        punctuation_error = False
         recovered_ocr = False
         if (
             metrics.doi_status == "INEXISTENTE_404"
             and official and official.doi_oficial and ref.doi
-            and metrics.similaridade_titulo_pct >= 98
+            and metrics.faixa_similaridade_titulo == "FORTE"
             and metrics.correspondencia_autoria == "ALTA"
         ):
             cited_doi = ref.doi.strip().lower()
             official_doi = official.doi_oficial.strip().lower()
-            if from_pdf and metrics.diferenca_ano == 0 and len(cited_doi) == len(official_doi):
+            prefix, _, suffix = cited_doi.partition("/")
+            other_prefix, _, other_suffix = official_doi.partition("/")
+            shorter, longer = sorted((suffix, other_suffix), key=len)
+            punctuation_error = (
+                prefix == other_prefix and metrics.diferenca_ano == 0
+                and abs(len(suffix) - len(other_suffix)) == 1
+                and any(
+                    longer[:i] + longer[i+1:] == shorter
+                    for i, char in enumerate(longer) if char == "."
+                )
+            )
+            if from_pdf and metrics.similaridade_titulo_pct >= 98 and metrics.diferenca_ano == 0 and len(cited_doi) == len(official_doi):
                 differences = [
                     (left, right) for left, right in zip(cited_doi, official_doi) if left != right
                 ]
@@ -242,7 +170,7 @@ class BibliographicAuditorAgent:
                     and len(differences) == 1
                     and differences[0] in {("1", "i"), ("1", "l"), ("0", "o")}
                 )
-            if cited_doi == official_doi or recovered_ocr:
+            if (cited_doi == official_doi and metrics.similaridade_titulo_pct >= 98) or recovered_ocr:
                 metrics = metrics.model_copy(update={
                     "doi_status": "VALIDO_CORRESPONDENTE",
                     "doi_resolvido": True,
@@ -250,6 +178,12 @@ class BibliographicAuditorAgent:
 
         verdict, category, action = evaluate_decision_matrix(metrics)
         diagnosis = build_deterministic_explanation(ref, official, metrics, verdict, category)
+        if ambiguous:
+            diagnosis += " Candidatos com a mesma evidência possuem DOIs distintos: " + ", ".join(sorted(toolkit.tied_dois)) + "."
+        if punctuation_error:
+            correction = make_correction(official, index)
+            diagnosis += f" Obra localizada em {official.fonte_api}. O DOI cadastrado ({official.doi_oficial}) difere por um ponto."
+            action = "Confira a pontuação do DOI no documento original."
         if recovered_ocr:
             diagnosis += (
                 f" O DOI extraído do PDF ({ref.doi}) difere do DOI cadastrado "
@@ -257,22 +191,29 @@ class BibliographicAuditorAgent:
                 "O registro oficial confirmou título, autoria e ano."
             )
             action = "Use o DOI cadastrado ao copiar a referência do PDF."
-        if failed_hosts and category in {
-            HallucinationCategory.GHOST_REFERENCE, HallucinationCategory.DOI_FABRICATION
-        }:
-            verdict = VerdictStatus.SUSPEITA
-            category = HallucinationCategory.CONSULTA_INCONCLUSIVA
-            diagnosis = "A consulta ficou incompleta. Serviços com falha: " + ", ".join(sorted(failed_hosts))
-            action = "Repita a auditoria ou verifique a referência manualmente."
+        if failed_hosts:
+            diagnosis += " Consultas incompletas em " + ", ".join(sorted(failed_hosts)) + "."
 
+        linked_doi = official is not None and official == toolkit.doi_resolved_work
+        confirmed = (linked_doi or correction is not None or (
+            metrics.faixa_similaridade_titulo == "FORTE"
+            and metrics.correspondencia_autoria == "ALTA" and metrics.ano_aceitavel is True
+            and metrics.doi_status != "CANDIDATO_OUTRO_DOI"
+        ))
+        if official and not confirmed:
+            diagnosis += f" Candidato sem confirmação: {official.titulo_oficial} ({official.doi_oficial or official.fonte_api})."
         return ReferenceAuditResult(
             indice=index,
+            correcao_verificada=correction,
+            estado_investigacao="Correção verificada" if correction else None,
             referencia_extraida=ref,
             status_final=verdict,
             categoria_taxonomia=category,
             diagnostico_explicativo=diagnosis,
             acao_recomendada=action,
-            melhor_correspondencia_oficial=official,
+            melhor_correspondencia_oficial=official if confirmed else None,
+            candidato_nao_confirmado=official if not confirmed else None,
+            dois_ambiguos=sorted(toolkit.tied_dois) if ambiguous else [],
             metricas=metrics,
             rastro_tools=toolkit.traces,
             falhas_consulta=sorted(failed_hosts),

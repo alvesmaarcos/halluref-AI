@@ -74,7 +74,8 @@ def main(argv: list[str] | None = None) -> int:
             Panel.fit(
                 f"[bold cyan]ALUC — Iniciando Auditoria Bibliográfica[/bold cyan]\n"
                 f"Arquivo: [yellow]{input_path}[/yellow]\n"
-                f"Modelo Gemini: [green]{cfg.gemini_model}[/green]"
+                f"Extração: [green]{cfg.gemini_parser_model}[/green]\n"
+                f"Investigação: [green]{cfg.gemini_model}[/green]"
             )
         )
 
@@ -97,11 +98,13 @@ def main(argv: list[str] | None = None) -> int:
         summary_table.add_column("VÁLIDAS", justify="center", style="green")
         summary_table.add_column("SUSPEITAS (Revisar)", justify="center", style="yellow")
         summary_table.add_column("ALUCINADAS", justify="center", style="red")
+        summary_table.add_column("INCONCLUSIVAS", justify="center")
         summary_table.add_row(
             str(report.total_analisado),
             str(report.total_valido),
             str(report.total_suspeito),
             str(report.total_alucinado),
+            str(report.total_inconclusivo),
         )
         console.print(summary_table)
 
@@ -120,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
             elif res.status_final == VerdictStatus.SUSPEITA:
                 color = "yellow"
             else:
-                color = "red"
+                color = "red" if res.status_final == VerdictStatus.ALUCINADA else "cyan"
 
             detail_table.add_row(
                 str(res.indice),

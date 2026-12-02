@@ -114,7 +114,7 @@ def export_report_to_pdf(
         f"Total Analisado: {report.total_analisado}   |   "
         f"Validas: {report.total_valido}   |   "
         f"Suspeitas (Revisar): {report.total_suspeito}   |   "
-        f"Alucinadas: {report.total_alucinado}"
+        f"Alucinadas: {report.total_alucinado}   |   Inconclusivas: {report.total_inconclusivo}"
     )
     pdf.cell(
         0,
@@ -155,6 +155,9 @@ def export_report_to_pdf(
         elif res.status_final == VerdictStatus.SUSPEITA:
             bg_r, bg_g, bg_b = 255, 246, 215
             txt_r, txt_g, txt_b = 150, 100, 0
+        elif res.status_final == VerdictStatus.INCONCLUSIVA:
+            bg_r, bg_g, bg_b = 230, 238, 245
+            txt_r, txt_g, txt_b = 40, 65, 88
         else:
             bg_r, bg_g, bg_b = 253, 228, 228
             txt_r, txt_g, txt_b = 165, 25, 25

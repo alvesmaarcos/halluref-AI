@@ -1,4 +1,4 @@
-"""Investiga ambiguidades com duas chamadas estruturadas por documento."""
+"""Investiga ambiguidades em lotes de até dez referências."""
 
 from __future__ import annotations
 
@@ -8,15 +8,17 @@ from typing import Callable, Iterator, Literal, TypeVar
 from google import genai
 from pydantic import BaseModel, Field, ValidationError
 
+from aluc.agent.diagnosis import build_deterministic_explanation
 from aluc.clients.crossref import CrossrefClient
 from aluc.clients.http_client import observe_requests
 from aluc.clients.openalex import OpenAlexClient
 from aluc.clients.semantic_scholar import SemanticScholarClient
 from aluc.config import AlucConfig
-from aluc.rules.metrics import compute_comparison_metrics
+from aluc.rules.metrics import publication_conflict, compute_comparison_metrics, evaluate_decision_matrix, normalize_text
 from aluc.schemas import (
     HallucinationCategory,
     OfficialWorkMetadata,
+    ParsedReference,
     ReferenceAuditResult,
     ToolCallTrace,
     VerifiedCorrection,
@@ -55,13 +57,16 @@ def _structured_request(
         model=config.gemini_model,
         system_instruction=instruction,
         input=json.dumps(payload, ensure_ascii=False),
-        response_mime_type="application/json",
         response_format={
-            "type": "object",
-            "properties": {name: {"type": "array", "items": item_type.model_json_schema()}},
-            "required": [name],
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": {
+                "type": "object",
+                "properties": {name: {"type": "array", "items": item_type.model_json_schema()}},
+                "required": [name],
+            },
         },
-        generation_config={"seed": config.seed, "thinking_level": config.thinking_level},
+        generation_config={"thinking_level": config.thinking_level},
     )
     rows = json.loads(interaction.output_text)[name]
     if not isinstance(rows, list):
@@ -73,7 +78,19 @@ def _structured_request(
             continue
 
 
-def _make_correction(work: OfficialWorkMetadata, index: int) -> VerifiedCorrection:
+def compatible_correction(ref: ParsedReference, work: OfficialWorkMetadata) -> bool:
+    metrics = compute_comparison_metrics(ref, work)
+    return (
+        not publication_conflict(ref, work)
+        and metrics.faixa_similaridade_titulo == "FORTE"
+        and metrics.correspondencia_autoria == "ALTA"
+        and metrics.diferenca_ano == 0
+        and (not ref.veiculo or normalize_text(ref.veiculo) == normalize_text(work.veiculo_oficial or ""))
+        and (not ref.doi or bool(work.doi_oficial))
+    )
+
+
+def make_correction(work: OfficialWorkMetadata, index: int) -> VerifiedCorrection:
     kind = (work.tipo_oficial or "").lower()
     if kind in {"journal-article", "article", "journalarticle"}:
         entry_type, venue_field = "article", "journal"
@@ -111,15 +128,14 @@ def investigate_references(
     providers: dict[Provider, SearchClient],
     notify: Callable[[str], None],
 ) -> int:
-    pending = [result for result in results if result.status_final != VerdictStatus.VALIDA]
+    pending = [result for result in results if result.status_final != VerdictStatus.VALIDA and not result.correcao_verificada]
     for result in pending:
         result.estado_investigacao = "Revisão manual"
     eligible = sorted(
-        (result for result in pending if not result.falhas_consulta
-         and result.referencia_extraida.titulo and result.referencia_extraida.autores),
+        (result for result in pending if result.referencia_extraida.titulo and result.referencia_extraida.autores),
         key=lambda result: (
             result.categoria_taxonomia not in {
-                HallucinationCategory.DOI_HIJACKING, HallucinationCategory.DOI_FABRICATION
+                HallucinationCategory.DOI_HIJACKING, HallucinationCategory.DOI_NAO_LOCALIZADO
             },
             result.indice,
         ),
@@ -129,7 +145,17 @@ def investigate_references(
             notify("Investigação assistida indisponível para os casos pendentes. Revisão manual indicada.")
         return 0
 
-    selected = {result.indice: result for result in eligible[:10]}
+    return sum(
+        _investigate_batch(eligible[start:start + 10], client, config, providers, notify)
+        for start in range(0, len(eligible), 10)
+    )
+
+
+def _investigate_batch(
+    batch: list[ReferenceAuditResult], client: genai.Client, config: AlucConfig,
+    providers: dict[Provider, SearchClient], notify: Callable[[str], None],
+) -> int:
+    selected = {result.indice: result for result in batch}
     evidence = [
         {
             "indice": index,
@@ -168,11 +194,13 @@ def investigate_references(
         counts[index] = counts.get(index, 0) + 1
         result = selected[index]
         notify(f"Investigando referência {index} em {request.provedor}…")
+        errors = set()
 
         def observe(host: str, status: int | None) -> None:
             if status is None:
                 notify(f"Referência {index} · Aguardando resposta de {host}…")
             elif status >= 400:
+                errors.add(f"{host} HTTP {status}")
                 if host not in result.falhas_consulta:
                     result.falhas_consulta.append(host)
                 notify(f"Referência {index} · Consulta a {host} falhou (HTTP {status}).")
@@ -183,7 +211,8 @@ def investigate_references(
         result.rastro_tools.append(ToolCallTrace(
             tool_name="busca_adicional",
             arguments={"provedor": request.provedor, "consulta": query},
-            summary_result=f"{request.provedor} retornou {len(found)} registro(s).",
+            summary_result=(f"{request.provedor} retornou {len(found)} registro(s)." if not errors
+                            else "Consulta incompleta: " + ", ".join(sorted(errors)) + "."),
             candidates_found=len(found),
         ))
         for work in found:
@@ -220,13 +249,34 @@ def investigate_references(
             continue
         work = records[choice.candidato - 1]
         ref = result.referencia_extraida
-        metrics = compute_comparison_metrics(ref, work)
-        if metrics.similaridade_titulo_pct < 85 or metrics.correspondencia_autoria != "ALTA":
+        if not compatible_correction(ref, work):
             continue
-        if result.metricas.doi_status in {"CRUZADO_HIJACKED", "INEXISTENTE_404"} and (
+        if result.dois_ambiguos and (not ref.doi or (work.doi_oficial or "").casefold() != ref.doi.casefold()):
+            continue
+        if result.metricas.doi_status == "CRUZADO_HIJACKED" and (
             (work.doi_oficial or "").casefold() == (ref.doi or "").casefold()
         ):
             continue
-        result.correcao_verificada = _make_correction(work, result.indice)
+        doi_status = result.metricas.doi_status
+        if doi_status != "CRUZADO_HIJACKED":
+            if ref.doi and work.doi_oficial.casefold() == ref.doi.casefold():
+                doi_status = "RESOLVIDO"
+            elif ref.doi and doi_status != "INEXISTENTE_404":
+                doi_status = "CANDIDATO_OUTRO_DOI"
+            metrics = compute_comparison_metrics(ref, work, doi_status)
+            verdict, category, action = evaluate_decision_matrix(metrics)
+            if verdict == VerdictStatus.INCONCLUSIVA:
+                continue
+            result.metricas = metrics
+            result.melhor_correspondencia_oficial = work
+            result.candidato_nao_confirmado = None
+            result.dois_ambiguos = []
+            result.status_final = verdict
+            result.categoria_taxonomia = category
+            result.acao_recomendada = action
+            result.diagnostico_explicativo = build_deterministic_explanation(ref, work, metrics, verdict, category)
+            if result.falhas_consulta:
+                result.diagnostico_explicativo += " Consultas incompletas em " + ", ".join(result.falhas_consulta) + "."
+        result.correcao_verificada = make_correction(work, result.indice)
         result.estado_investigacao = "Correção verificada"
     return 2

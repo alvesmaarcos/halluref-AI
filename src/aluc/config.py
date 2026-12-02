@@ -22,6 +22,7 @@ class AlucConfig:
     openalex_min_interval_sec: float = 0.25
     semantic_scholar_min_interval_sec: float = 1.0
     http_timeout_sec: float = 15.0
+    gemini_parser_model: str = "gemini-3.5-flash-lite"
 
     @classmethod
     def from_env(
@@ -44,6 +45,7 @@ class AlucConfig:
         return cls(
             gemini_api_key=api_key,
             gemini_model=model,
+            gemini_parser_model=os.getenv("ALUC_GEMINI_PARSER_MODEL", "").strip() or cls.gemini_parser_model,
         )
 
     @property

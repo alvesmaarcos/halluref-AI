@@ -35,7 +35,7 @@ def normalize_text(text: str) -> str:
     without_accents = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
     lowered = without_accents.lower()
     # Substitui qualquer caractere não alfanumérico por espaço
-    alnum_only = re.sub(r"[^a-z0-9\s]", " ", lowered)
+    alnum_only = re.sub(r"[\W_]", " ", lowered, flags=re.UNICODE)
     return re.sub(r"\s+", " ", alnum_only).strip()
 
 
@@ -80,7 +80,8 @@ def extract_surname(author_name: str) -> str:
     if not author_name:
         return ""
 
-    cleaned = author_name.strip()
+    cleaned = re.sub(r"(?<=\w)-\s+(?=\w)", "", author_name.strip())
+    cleaned = cleaned.translate(str.maketrans({"ø": "o", "Ø": "O", "ł": "l", "Ł": "L"}))
     if normalize_text(cleaned) in ET_AL_TOKENS:
         return ""
 
@@ -112,10 +113,10 @@ def extract_surnames_list(authors: List[str]) -> Tuple[List[str], bool]:
         norm_raw = normalize_text(raw)
         if not norm_raw:
             continue
-        if "et al" in norm_raw or norm_raw == "others":
+        if re.search(r"\bet al\b", norm_raw) or norm_raw == "others":
             has_et_al = True
             # Se o texto tiver "Vaswani et al.", ainda extrai "vaswani" antes do et al
-            cleaned_before = re.sub(r"\bet\s+al\b.*", "", norm_raw).strip()
+            cleaned_before = re.sub(r"\bet\s+al\b.*", "", raw, flags=re.I).strip(" ,;") if norm_raw != "others" else ""
             if cleaned_before:
                 s = extract_surname(cleaned_before)
                 if s and s not in {"et", "al"}:
@@ -134,6 +135,8 @@ def _surnames_match(s1: str, s2: str) -> bool:
     if not s1 or not s2:
         return False
     if s1 == s2:
+        return True
+    if min(len(s1), len(s2)) >= 6 and s1.replace("rn", "m") == s2.replace("rn", "m"):
         return True
     if len(s1) >= 6 and len(s2) >= 6 and fuzz.ratio(s1, s2) >= 88.0:
         return True
@@ -316,6 +319,33 @@ def evaluate_scope_exception_rn05(ref: ParsedReference) -> Tuple[bool, Optional[
     return False, None
 
 
+def publication_conflict(ref: ParsedReference, work: OfficialWorkMetadata) -> bool:
+    # ISBN-10 e ISBN-13 podem designar a mesma edição.
+    def edition_key(value: str) -> str:
+        digits = re.sub(r"[\s-]", "", value).upper()
+        if len(digits) == 10:
+            return "978" + digits[:9]
+        return digits[:12]
+
+    cited_isbns = re.findall(
+        r"(?i)\bISBN(?:-1[03])?[\s:={\"-]*((?:\d[\s-]*){12}\d|(?:\d[\s-]*){9}[\dX])\b",
+        ref.texto_original,
+    )
+    comparable_isbns = bool(cited_isbns and work.isbns)
+    if comparable_isbns and {edition_key(i) for i in cited_isbns}.isdisjoint(edition_key(i) for i in work.isbns):
+        return True
+    kind = (work.tipo_oficial or "").lower()
+    if kind in {"preprint", "posted-content"} and ref.tipo_inferido != ReferenceType.PREPRINT:
+        if re.search(r"(?i)\b(journal|transactions|revista|proceedings|anais)\b", ref.veiculo or ""):
+            return True
+    book = ref.tipo_inferido == ReferenceType.BOOK or re.search(
+        r"(?i)\b(?:editora|isbn)\b", ref.veiculo or ""
+    )
+    return bool(book and (kind in {
+        "journal-article", "article", "review", "book-review", "peer-review"
+    } or (not comparable_isbns and ref.ano and work.ano_oficial and abs(ref.ano - work.ano_oficial) > 2)))
+
+
 def compute_comparison_metrics(
     ref: ParsedReference,
     official: Optional[OfficialWorkMetadata],
@@ -331,7 +361,7 @@ def compute_comparison_metrics(
             doi_status=doi_resolution_status,
             similaridade_titulo_pct=0.0,
             faixa_similaridade_titulo="NAO_ENCONTRADO",
-            correspondencia_autoria="SEM_INTERSECAO",
+            correspondencia_autoria="NAO_AVALIADO",
             primeiro_autor_coincide=False,
             intersecao_demais_autores_pct=0.0,
             sobrenomes_citados=extract_surnames_list(ref.autores)[0],
@@ -344,6 +374,13 @@ def compute_comparison_metrics(
         )
 
     sim_pct = calculate_title_similarity(ref.titulo, official.titulo_oficial)
+    # Só recombina campos quando a combinação inteira coincide fortemente com o título.
+    if ref.veiculo and sim_pct < 85:
+        combined = calculate_title_similarity(f"{ref.titulo} {ref.veiculo}", official.titulo_oficial)
+        venue_words = normalize_text(ref.veiculo)
+        if (combined >= 90 and len(venue_words.split()) >= 2
+                and normalize_text(official.titulo_oficial).endswith(" " + venue_words)):
+            sim_pct = combined
     sim_tier = classify_title_similarity(sim_pct)
     author_eval = evaluate_author_intersection(ref.autores, official.autores_oficiais)
     year_diff, year_ok = evaluate_year_tolerance(ref.ano, official.ano_oficial)
@@ -351,10 +388,17 @@ def compute_comparison_metrics(
     # Atualiza status do DOI se foi resolvido
     doi_status = doi_resolution_status
     if ref.doi and doi_status == "RESOLVIDO":
-        if sim_pct < 60.0:
+        if official.doi_oficial and ref.doi.casefold() != official.doi_oficial.casefold():
+            doi_status = "CANDIDATO_OUTRO_DOI"
+        elif (sim_pct < 60 and normalize_text(ref.titulo) and normalize_text(official.titulo_oficial)
+                and len(normalize_text(ref.titulo)) >= 4
+                and any(len(name) > 1 for name in author_eval["sobrenomes_citados"])
+                and any(len(name) > 1 for name in author_eval["sobrenomes_oficiais"])
+                and author_eval["correspondencia_autoria"] == "SEM_INTERSECAO"
+                and year_ok is False):
             doi_status = "CRUZADO_HIJACKED"
         else:
-            doi_status = "VALIDO_CORRESPONDENTE"
+            doi_status = "VALIDO_CORRESPONDENTE" if sim_pct >= 85 else "RESOLVIDO_DIVERGENTE"
 
     return ComparisonMetrics(
         doi_informado=ref.doi,
@@ -382,101 +426,30 @@ def evaluate_decision_matrix(
 
     Retorna (status_final, categoria_taxonomia, acao_recomendada).
     """
-    # 1. RN01 Critério 2: DOI Cruzado (Hijacked) -> ALUCINADA
+    review = "Confira o trecho original e o registro bibliográfico antes de alterar a referência."
+    inconclusive = (VerdictStatus.INCONCLUSIVA, HallucinationCategory.CONSULTA_INCONCLUSIVA, review)
+    strong = metrics.faixa_similaridade_titulo == "FORTE"
+    authors = metrics.correspondencia_autoria
+    if metrics.excecao_escopo_rn05 and not (
+        strong and authors == "ALTA" and metrics.ano_aceitavel is True
+        and (not metrics.doi_informado or metrics.doi_status == "VALIDO_CORRESPONDENTE")
+    ):
+        return VerdictStatus.INCONCLUSIVA, HallucinationCategory.UNVERIFIABLE_GREY_LITERATURE, review
     if metrics.doi_status == "CRUZADO_HIJACKED":
-        return (
-            VerdictStatus.ALUCINADA,
-            HallucinationCategory.DOI_HIJACKING,
-            "Remover a referência do artigo ou substituir por uma fonte real verificada.",
-        )
-
-    # 2. RN01 Critério 1: DOI Inexistente (404) com título também ausente (<85% ou sem autores compatíveis) -> ALUCINADA
-    if metrics.doi_status == "INEXISTENTE_404" and (
-        metrics.similaridade_titulo_pct < 85.0
-        or metrics.correspondencia_autoria == "SEM_INTERSECAO"
-    ):
-        return (
-            VerdictStatus.ALUCINADA,
-            HallucinationCategory.DOI_FABRICATION,
-            "Remover a referência do artigo ou substituir por uma fonte real verificada.",
-        )
-
-    # 3. RN05: Exceções de Escopo (normas ISO/ABNT, legislação, sites web, monografias/livros locais)
-    # Se não houver correspondência forte confirmada com autoria compatível, classifica para Revisão Manual (RN05)
-    if metrics.excecao_escopo_rn05 and (
-        metrics.similaridade_titulo_pct < 85.0
-        or metrics.correspondencia_autoria == "SEM_INTERSECAO"
-    ):
-        return (
-            VerdictStatus.SUSPEITA,
-            HallucinationCategory.UNVERIFIABLE_GREY_LITERATURE,
-            "Verificar manualmente o trecho extraído ou corrigir pequenos erros de metadados.",
-        )
-
-    # 4. Caso 1 de Alucinação (Fantasma / Ghost Reference):
-    # - Similaridade < 60% em todas as bases, OU
-    # - Similaridade parcial (60% a 84%) porém 0% de interseção nos autores (mero ruído lexical na busca)
-    if metrics.similaridade_titulo_pct < 60.0 or (
-        metrics.similaridade_titulo_pct < 85.0
-        and metrics.correspondencia_autoria == "SEM_INTERSECAO"
-    ):
-        return (
-            VerdictStatus.ALUCINADA,
-            HallucinationCategory.GHOST_REFERENCE,
-            "Remover a referência do artigo ou substituir por uma fonte real verificada.",
-        )
-
-    # 5. Caso 2 de Alucinação (Quimera / Atribuição Falsa):
-    # Título confirmado (>= 85%), mas 0% de interseção nos sobrenomes dos autores (RN03)
-    if metrics.correspondencia_autoria == "SEM_INTERSECAO":
-        return (
-            VerdictStatus.ALUCINADA,
-            HallucinationCategory.CHIMERA,
-            "Remover a referência do artigo ou substituir por uma fonte real verificada.",
-        )
-
-    # 6. Se o DOI informado retornou 404 mas o título (>=85%) e os autores reais existem na busca textual
+        return (VerdictStatus.ALUCINADA, HallucinationCategory.DOI_HIJACKING,
+                "Confira o DOI citado e substitua o identificador se a divergência for confirmada.")
     if metrics.doi_status == "INEXISTENTE_404":
-        return (
-            VerdictStatus.SUSPEITA,
-            HallucinationCategory.DOI_FABRICATION,
-            "A obra existe, mas o DOI citado retorna 404. Corrigir ou remover o DOI inválido.",
-        )
-
-    # 7. Título entre 60% e 84.99% com autores compatíveis (ALTA ou PARCIAL) -> SUSPEITA (Revisar)
-    if 60.0 <= metrics.similaridade_titulo_pct < 85.0:
-        return (
-            VerdictStatus.SUSPEITA,
-            HallucinationCategory.PARTIAL_TITLE_OR_METADATA,
-            "Verificar manualmente o trecho extraído ou corrigir pequenos erros de metadados.",
-        )
-
-    # 8. Título >= 85%, mas ano diverge em mais de 2 anos (RN04) -> SUSPEITA (Revisar)
+        return VerdictStatus.SUSPEITA, HallucinationCategory.DOI_NAO_LOCALIZADO, "Confira a transcrição do DOI."
+    if authors == "NAO_AVALIADO" or metrics.faixa_similaridade_titulo in {"NAO_ENCONTRADO", "BAIXA"}:
+        return inconclusive
+    if authors == "SEM_INTERSECAO":
+        if strong and metrics.doi_status == "VALIDO_CORRESPONDENTE":
+            return VerdictStatus.SUSPEITA, HallucinationCategory.FALSE_AUTHORSHIP, review
+        return inconclusive
+    if not strong or authors == "PARCIAL":
+        return VerdictStatus.SUSPEITA, HallucinationCategory.PARTIAL_TITLE_OR_METADATA, review
     if metrics.ano_aceitavel is False:
-        return (
-            VerdictStatus.SUSPEITA,
-            HallucinationCategory.VENUE_OR_YEAR_DISTORTION,
-            "Verificar manualmente o trecho extraído ou corrigir pequenos erros de metadados.",
-        )
-
-    # 9. Título >= 85%, mas correspondência de autoria apenas PARCIAL (RN03) -> SUSPEITA (Revisar)
-    if metrics.correspondencia_autoria == "PARCIAL":
-        return (
-            VerdictStatus.SUSPEITA,
-            HallucinationCategory.PARTIAL_TITLE_OR_METADATA,
-            "Verificar manualmente a lista de autores (divergência no primeiro autor ou omissão de coautores).",
-        )
-
-    if metrics.doi_informado and not metrics.doi_resolvido:
-        return (
-            VerdictStatus.SUSPEITA,
-            HallucinationCategory.CONSULTA_INCONCLUSIVA,
-            "Não foi possível confirmar o DOI. Repita a consulta ou verifique o registro manualmente.",
-        )
-
-    # 10. Condição de VÁLIDA: Título >= 85% E Autoria ALTA E (DOI válido ou ausente) E diferença de ano <= 2
-    return (
-        VerdictStatus.VALIDA,
-        HallucinationCategory.NONE,
-        "Nenhuma ação necessária. Referência íntegra.",
-    )
+        return VerdictStatus.SUSPEITA, HallucinationCategory.VENUE_OR_YEAR_DISTORTION, review
+    if metrics.ano_aceitavel is None or (metrics.doi_informado and not metrics.doi_resolvido):
+        return inconclusive
+    return VerdictStatus.VALIDA, HallucinationCategory.NONE, "Nenhuma ação necessária."
