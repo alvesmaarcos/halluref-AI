@@ -147,7 +147,7 @@ def test_decision_matrix_all_scenarios():
     assert status == VerdictStatus.ALUCINADA
     assert cat == HallucinationCategory.DOI_HIJACKING
 
-    # Cenário 3: ALUCINADA - Quimera (Título >= 85%, mas 0% de interseção nos autores - RN03)
+    # Cenário 3: INCONCLUSIVA - Autoria divergente sem DOI (Título >= 85%, mas 0% de interseção nos autores - RN03)
     ref_chimera = ParsedReference(
         texto_original="Silva, Santos (2015) Deep learning. Nature.",
         titulo="Deep learning",
@@ -156,10 +156,10 @@ def test_decision_matrix_all_scenarios():
     )
     m_chimera = compute_comparison_metrics(ref_chimera, official_dl, "NAO_INFORMADO")
     status, cat, _ = evaluate_decision_matrix(m_chimera)
-    assert status == VerdictStatus.ALUCINADA
-    assert cat == HallucinationCategory.CHIMERA
+    assert status == VerdictStatus.INCONCLUSIVA
+    assert cat == HallucinationCategory.CONSULTA_INCONCLUSIVA
 
-    # Cenário 4: ALUCINADA - Invenção Total (Ghost Reference - RN02 < 60%)
+    # Cenário 4: INCONCLUSIVA - Busca sem correspondência (Ghost Reference - RN02 < 60%)
     ref_ghost = ParsedReference(
         texto_original="Almeida (2024) Quantum Sub-Symbolic Hyper-Networks",
         titulo="Quantum Sub-Symbolic Hyper-Networks in Zero Gravity",
@@ -168,8 +168,8 @@ def test_decision_matrix_all_scenarios():
     )
     m_ghost = compute_comparison_metrics(ref_ghost, None, "NAO_INFORMADO")
     status, cat, _ = evaluate_decision_matrix(m_ghost)
-    assert status == VerdictStatus.ALUCINADA
-    assert cat == HallucinationCategory.GHOST_REFERENCE
+    assert status == VerdictStatus.INCONCLUSIVA
+    assert cat == HallucinationCategory.CONSULTA_INCONCLUSIVA
 
     # Cenário 5: SUSPEITA - Distorção Temporal (> 2 anos - RN04)
     ref_year = ParsedReference(
@@ -183,7 +183,7 @@ def test_decision_matrix_all_scenarios():
     assert status == VerdictStatus.SUSPEITA
     assert cat == HallucinationCategory.VENUE_OR_YEAR_DISTORTION
 
-    # Cenário 6: SUSPEITA - Exceção RN05 (Norma técnica ausente nas APIs)
+    # Cenário 6: INCONCLUSIVA - Exceção RN05 (Norma técnica ausente nas APIs)
     ref_rn05 = ParsedReference(
         texto_original="ABNT NBR 14724:2011",
         titulo="ABNT NBR 14724: Informação e documentação",
@@ -193,5 +193,5 @@ def test_decision_matrix_all_scenarios():
     )
     m_rn05 = compute_comparison_metrics(ref_rn05, None, "NAO_INFORMADO")
     status, cat, _ = evaluate_decision_matrix(m_rn05)
-    assert status == VerdictStatus.SUSPEITA
+    assert status == VerdictStatus.INCONCLUSIVA
     assert cat == HallucinationCategory.UNVERIFIABLE_GREY_LITERATURE

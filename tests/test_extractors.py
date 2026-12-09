@@ -185,9 +185,9 @@ def test_pdf_numbering_gap_triggers_one_assisted_extraction():
         calls.append(kwargs)
         assert "estruturar a bibliografia" in events[-1]
         return SimpleNamespace(output_text="""{"referencias": [
-            {"titulo": "An empirical study", "texto_original": "[1] Miller"},
-            {"titulo": "Related manuscript", "texto_original": "[2] Wong"},
-            {"titulo": "Another field", "texto_original": "[3] Tan"}
+            {"titulo": "An empirical study", "texto_original": "[1] Miller (2024). An empirical study. Journal."},
+            {"titulo": "Related manuscript", "texto_original": "Wong (2020). Related manuscript. Journal."},
+            {"titulo": "Another field", "texto_original": "[3] Tan (2019). Another field. Journal."}
         ]}""")
 
     parser.client = SimpleNamespace(interactions=SimpleNamespace(create=extract))
@@ -240,3 +240,64 @@ def test_acm_year_boundary_preserves_author_initials():
 
     assert reference.autores == ["He Zhang", "John M. Carroll"]
     assert reference.titulo == "Harnessing AI in research"
+
+
+def test_initials_do_not_become_titles():
+    from aluc.agent.parser_agent import _heuristic_parse_plain_references
+
+    for citation, title, authors in [
+        ("J. Smith. A study of forests. Nature. 2020.", "A study of forests", ["J. Smith"]),
+        ("Silva, J. A. Estudos costeiros. Revista. 2020.", "Estudos costeiros", ["Silva, J. A"]),
+    ]:
+        [parsed] = _heuristic_parse_plain_references("[1] " + citation)
+        assert (parsed.titulo, parsed.autores) == (title, authors)
+
+
+def test_assisted_extraction_requires_source_evidence():
+    from aluc.agent.parser_agent import _grounded_extraction
+    from aluc.schemas import ParsedReference
+
+    source = "[1] Jane Doe. Forest census. 2020. 10.1234/woods"
+    ref = ParsedReference(texto_original=source, titulo="Forest census",
+                          autores=["Jane Doe"], ano=2020, doi="10.1234/woods")
+    assert _grounded_extraction([ref], source)
+    for change in [{"titulo": "Different census"}, {"autores": ["John Doe"]}, {"ano": 2022},
+                   {"doi": None}, {"doi": "10.1234/wood"}, {"texto_original": "Forest census"}]:
+        assert not _grounded_extraction([ref.model_copy(update=change)], source)
+    assert not _grounded_extraction([ref, ref], source)
+
+
+def test_plain_parser_preserves_quoted_prefix_and_cleans_publication_tail():
+    from aluc.agent.parser_agent import _heuristic_parse_plain_references
+    source = ('[1] Ana Luís, Nicolás Silva, andJohn Mori. 2022. "Roots" in soil: '
+              'a field survey? Eco Studies 12 (31 May 2022), e113. doi:10.1234/\nfield.3')
+    [ref] = _heuristic_parse_plain_references(source)
+    assert ref.autores == ["Ana Luís", "Nicolás Silva", "John Mori"]
+    assert ref.titulo == '"Roots" in soil: a field survey?'
+    assert ref.veiculo.startswith("Eco Studies")
+    assert ref.doi == "10.1234/field.3"
+    assert ref.texto_original == source
+
+
+def test_flash_lite_receives_only_uncertain_entries():
+    import json
+    from types import SimpleNamespace
+    from aluc.agent.parser_agent import SemanticReferenceParser
+    from aluc.config import AlucConfig
+    good = "[1] Ana Melo. 2022. Soil maps. Eco Studies."
+    uncertain = "[2] Jane Mori. 2023. Roots. A field survey of the coastal forest. Eco Studies."
+    parser = SemanticReferenceParser(AlucConfig())
+    calls = []
+    def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(output_text=json.dumps({"referencias": [{
+            "texto_original": uncertain, "titulo": "Roots. A field survey of the coastal forest",
+            "autores": ["Jane Mori"], "ano": 2023, "veiculo": "Eco Studies"
+        }]}))
+    parser.client = SimpleNamespace(interactions=SimpleNamespace(create=create))
+    rows = parser.parse_references(good + "\n" + uncertain)
+    assert calls[0]["response_format"]["mime_type"] == "application/json"
+    assert "referencias" in calls[0]["response_format"]["schema"]["properties"]
+    assert len(calls) == 1 and good not in calls[0]["input"]
+    assert calls[0]["model"] == "gemini-3.5-flash-lite"
+    assert rows[0].texto_original == good and rows[1].titulo.startswith("Roots. A field")

@@ -10,9 +10,10 @@ from aluc.clients.openalex import OpenAlexClient
 from aluc.clients.semantic_scholar import SemanticScholarClient
 from aluc.config import AlucConfig
 from aluc.rules.metrics import (
-    calculate_title_similarity,
+    publication_conflict,
     compute_comparison_metrics,
     evaluate_decision_matrix,
+    normalize_text,
 )
 from aluc.schemas import (
     ComparisonMetrics,
@@ -123,6 +124,7 @@ class ReferenceAuditToolkit:
         )
         self.doi_resolved_work: Optional[OfficialWorkMetadata] = None
         self.best_candidate: Optional[OfficialWorkMetadata] = None
+        self.tied_dois: set[str] = set()
         self.best_metrics: ComparisonMetrics = compute_comparison_metrics(
             reference, None, self.doi_resolution_status
         )
@@ -139,8 +141,7 @@ class ReferenceAuditToolkit:
             SemanticScholarClient(http),
         )
 
-    @staticmethod
-    def _candidate_rank_key(m: ComparisonMetrics) -> tuple[int, int, float, float]:
+    def _candidate_rank_key(self, m: ComparisonMetrics, work: OfficialWorkMetadata) -> tuple:
         """Chave de ordenação para desempatar candidatos homônimos:
         1. Faixa de similaridade de título (FORTE=2, PARCIAL=1, BAIXA=0)
         2. Nível de interseção de autoria quando título é forte/parcial (ALTA=2, PARCIAL=1, outros=0)
@@ -161,27 +162,48 @@ class ReferenceAuditToolkit:
         return (
             tier_score,
             auth_score if tier_score > 0 else 0,
+            m.doi_resolvido,
+            m.ano_aceitavel is True,
+            bool(self.reference.veiculo) and normalize_text(self.reference.veiculo) == normalize_text(work.veiculo_oficial or ""),
             m.similaridade_titulo_pct,
             year_penalty,
         )
+
+    def _metrics_for(self, candidate: Optional[OfficialWorkMetadata]) -> ComparisonMetrics:
+        status = self.doi_resolution_status
+        if status == "REGISTRADO_OUTRA_AGENCIA" and candidate and candidate.doi_oficial:
+            status = ("RESOLVIDO" if candidate.doi_oficial.casefold() == (self.reference.doi or "").casefold()
+                      else "CANDIDATO_OUTRO_DOI")
+        if self.doi_resolved_work and candidate != self.doi_resolved_work:
+            linked = (self.doi_resolved_work.doi_oficial or "").casefold()
+            if candidate and linked == (self.reference.doi or "").casefold() and linked and (candidate.doi_oficial or "").casefold() == linked:
+                status = "RESOLVIDO"
+            else:
+                status = "CANDIDATO_OUTRO_DOI"
+        return compute_comparison_metrics(self.reference, candidate, status)
 
     def _select_best_candidate(
         self, candidates: List[OfficialWorkMetadata]
     ) -> Tuple[Optional[OfficialWorkMetadata], float]:
         """Seleciona o melhor candidato da API priorizando faixa de título e interseção de autoria."""
         best_item: Optional[OfficialWorkMetadata] = None
-        best_rank: tuple[int, int, float, float] = (-1, -1, -1.0, -999.0)
+        best_rank = ()
         best_sim: float = 0.0
 
         for cand in candidates:
-            m = compute_comparison_metrics(
-                self.reference, cand, self.doi_resolution_status
-            )
-            rk = self._candidate_rank_key(m)
+            m = self._metrics_for(cand)
+            if (publication_conflict(self.reference, cand)
+                    or m.correspondencia_autoria not in {"ALTA", "PARCIAL"}
+                    or m.faixa_similaridade_titulo == "BAIXA"
+                    or (m.faixa_similaridade_titulo == "PARCIAL"
+                        and (m.correspondencia_autoria != "ALTA" or m.ano_aceitavel is not True))):
+                continue
+            rk = self._candidate_rank_key(m, cand)
             if rk > best_rank:
                 best_rank = rk
                 best_item = cand
                 best_sim = m.similaridade_titulo_pct
+            self._update_best_state(cand)
 
         return best_item, best_sim
 
@@ -189,21 +211,24 @@ class ReferenceAuditToolkit:
         self, candidate: Optional[OfficialWorkMetadata]
     ) -> ComparisonMetrics:
         """Atualiza o melhor candidato global da sessão caso supere o candidato anterior."""
-        metrics = compute_comparison_metrics(
-            self.reference, candidate, self.doi_resolution_status
-        )
-
-        # Se o DOI resolvido mostrou DOI Cruzado (Hijacked), preserva essa evidência crítica (RN01 Critério 2)
-        if self.doi_resolution_status == "CRUZADO_HIJACKED":
-            metrics.doi_status = "CRUZADO_HIJACKED"
-            metrics.doi_resolvido = True
+        metrics = self._metrics_for(candidate)
 
         if candidate is not None:
-            if self.best_candidate is None or self._candidate_rank_key(
-                metrics
-            ) > self._candidate_rank_key(self.best_metrics):
+            if (self.best_candidate is not None and self.best_candidate == self.doi_resolved_work
+                    and self.best_metrics.doi_status in {"VALIDO_CORRESPONDENTE", "RESOLVIDO_DIVERGENTE"}
+                    and self.best_metrics.correspondencia_autoria == "ALTA"
+                    and self.best_metrics.faixa_similaridade_titulo != "BAIXA"
+                    and self.best_metrics.ano_aceitavel is True
+                    and metrics.doi_status == "CANDIDATO_OUTRO_DOI"):
+                return metrics
+            rank = self._candidate_rank_key(metrics, candidate)
+            previous = self._candidate_rank_key(self.best_metrics, self.best_candidate) if self.best_candidate else ()
+            if rank > previous:
                 self.best_candidate = candidate
                 self.best_metrics = metrics
+                self.tied_dois.clear()
+            if rank >= previous and candidate.doi_oficial:
+                self.tied_dois.add(candidate.doi_oficial.casefold())
         else:
             if self.best_candidate is None:
                 self.best_metrics = metrics
@@ -218,19 +243,15 @@ class ReferenceAuditToolkit:
         # Se estiver registrado em outra agência (ex: DataCite / arXiv), tenta resolver via OpenAlex
         if work is None and status == "REGISTRADO_OUTRA_AGENCIA":
             oa_work = self.openalex.resolve_doi(target_doi)
-            if oa_work is not None:
+            if oa_work is not None and (oa_work.doi_oficial or "").casefold() == target_doi:
                 status = "RESOLVIDO"
                 work = oa_work
 
         if status == "RESOLVIDO" and work is not None:
             self.doi_resolved_work = work
-            sim = calculate_title_similarity(
-                self.reference.titulo, work.titulo_oficial
-            )
-            if sim < 60.0:
-                self.doi_resolution_status = "CRUZADO_HIJACKED"
-            else:
-                self.doi_resolution_status = "VALIDO_CORRESPONDENTE"
+            self.doi_resolution_status = compute_comparison_metrics(
+                self.reference, work, "RESOLVIDO"
+            ).doi_status
             metrics = self._update_best_state(work)
             verdict, category, action = evaluate_decision_matrix(metrics)
 
@@ -264,7 +285,7 @@ class ReferenceAuditToolkit:
         metrics = self._update_best_state(None)
         verdict, category, action = evaluate_decision_matrix(metrics)
         summary = (
-            f"DOI '{target_doi}' retornou 404 Not Found no Crossref e no doi.org (DOI Inexistente - RN01 Critério 1)."
+            f"DOI '{target_doi}' não foi localizado no Crossref nem no registro Handle do doi.org."
         )
         if status != "INEXISTENTE_404":
             summary = f"Não foi possível confirmar o DOI '{target_doi}' ({status})."
@@ -297,7 +318,7 @@ class ReferenceAuditToolkit:
         candidates: List[OfficialWorkMetadata],
     ) -> Dict[str, Any]:
         best_cand, best_sim = self._select_best_candidate(candidates)
-        metrics = self._update_best_state(best_cand)
+        metrics = self._metrics_for(best_cand)
         effective_metrics = self.best_metrics
         verdict, category, action = evaluate_decision_matrix(effective_metrics)
 
@@ -307,6 +328,10 @@ class ReferenceAuditToolkit:
                 f"(Similaridade: {metrics.similaridade_titulo_pct:.1f}% [{metrics.faixa_similaridade_titulo}], "
                 f"Autoria: {metrics.correspondencia_autoria}, Ano oficial: {best_cand.ano_oficial})."
             )
+        elif candidates:
+            summary = (f"{provider_name}: {len(candidates)} candidato(s) descartado(s) por "
+                       "incompatibilidade de título, autoria, tipo ou edição. "
+                       f"Primeiro título retornado: '{candidates[0].titulo_oficial}'.")
         else:
             summary = f"{provider_name}: Nenhum resultado retornado para '{query_title}'."
 

@@ -13,7 +13,7 @@ def _status_badge(status: VerdictStatus) -> str:
         return "VÁLIDA"
     if status == VerdictStatus.SUSPEITA:
         return "SUSPEITA (Revisar)"
-    return "ALUCINADA"
+    return status.value
 
 
 def export_report_to_markdown(
@@ -43,6 +43,7 @@ def export_report_to_markdown(
             f"| **Total Analisado** | **{report.total_analisado}** | 100.0% |",
             f"| **Total Válido (VÁLIDA)** | {report.total_valido} | {(report.total_valido / total) * 100:.1f}% |",
             f"| **Total Suspeito (SUSPEITA - Revisar)** | {report.total_suspeito} | {(report.total_suspeito / total) * 100:.1f}% |",
+            f"| **Inconclusivas** | {report.total_inconclusivo} | {(report.total_inconclusivo / total) * 100:.1f}% |",
             f"| **Total Alucinado (ALUCINADA)** | {report.total_alucinado} | {(report.total_alucinado / total) * 100:.1f}% |",
             "",
             "---",
